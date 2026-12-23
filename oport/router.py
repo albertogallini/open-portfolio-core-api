@@ -18,6 +18,8 @@ from oport.oport_api import (
     get_factor_covariance_logic,
     get_portfolio_risk_logic,
     get_portfolio_tree_risk_logic,
+    get_correlation_history_logic,
+    get_correlation_matrix_logic,
     get_factor_attribution_logic,
 )
 from oport import fields
@@ -34,6 +36,8 @@ from oport.oport_api import (
     PORTFOLIO_RISK,
     PORTFOLIO_TREE_RISK,
     FACTOR_ATTRIBUTION,
+    CORRELATION_MATRIX,
+    CORRELATION_HISTORY,
 )
 
 router = Router(prefix="", description="Suite to manage user portfolios.")
@@ -1360,3 +1364,198 @@ def get_portfolio_factor_attribution(
         end_date=end_date,
     )
 
+
+@router.command(
+    methods=["GET"],
+    examples=[
+        PythonEx(
+            description="Correlation map of a portfolio's constituent returns.",
+            code=[
+                'obb.oport.get_correlation_matrix(portfolio_name="test_e2e_stocksplits", start_date="2021-10-01", end_date="2021-11-05", source="filesystem", filesystem_folder="tests/test_attribution_md/test_portfolios")',
+            ],
+        )
+    ],
+)
+def get_correlation_matrix(
+    portfolio_name: Annotated[
+        str, Query(description="The name of the portfolio or index.", example="test_e2e_stocksplits")
+    ] = "test",
+    source: Annotated[
+        Literal["filesystem", "s3", "ftp"],
+        Query(description="The source of data.", example="filesystem"),
+    ] = "filesystem",
+    filesystem_folder: Annotated[
+        Optional[str], Query(description="Filesystem path where the portfolio is stored.", example=None)
+    ] = None,
+    bucket_name: Annotated[
+        Optional[str], Query(description="S3 bucket for the portfolio.", example=None)
+    ] = None,
+    access_key_id: Annotated[Optional[str], Query(description="S3 access key.", example=None)] = None,
+    secret_access_key: Annotated[Optional[str], Query(description="S3 secret key.", example=None)] = None,
+    s3_host: Annotated[Optional[str], Query(description="S3 host address.", example=None)] = None,
+    s3_port: Annotated[Optional[str], Query(description="S3 host port.", example=None)] = None,
+    ftp_host: Annotated[Optional[str], Query(description="FTP host name.", example=None)] = None,
+    ftp_user: Annotated[Optional[str], Query(description="FTP user name.", example=None)] = None,
+    ftp_pass: Annotated[Optional[str], Query(description="FTP password.", example=None)] = None,
+    start_date: Annotated[
+        Optional[str], Query(description="Start of the window, YYYY-MM-DD.", example=None)
+    ] = None,
+    end_date: Annotated[
+        Optional[str], Query(description="End of the window, YYYY-MM-DD.", example=None)
+    ] = None,
+    classification: Annotated[
+        str,
+        Query(
+            description="Pipe-separated fields to bucket by, e.g. 'sector'. Blank correlates the individual constituents.",
+            example="",
+        ),
+    ] = "",
+    return_field: Annotated[
+        str, Query(description="Which return to correlate.", example="return_hlds")
+    ] = "return_hlds",
+    method: Annotated[
+        Literal["pearson", "kendall", "spearman"],
+        Query(description="Correlation method.", example="pearson"),
+    ] = "pearson",
+    min_observations: Annotated[
+        int, Query(description="Minimum overlapping returns for a pair.", example=5)
+    ] = 5,
+    cluster: Annotated[
+        bool,
+        Query(
+            description="Order names by hierarchical clustering so correlated groups sit together.",
+            example=True,
+        ),
+    ] = True,
+) -> OBBject:
+    """Correlation map of the constituent returns, over the window.
+
+    Bucketed when a classification is given, otherwise one row and column per
+    constituent.
+    """
+    r = get_correlation_matrix_logic(
+        portfolio_name=portfolio_name,
+        source=source,
+        filesystem_folder=filesystem_folder,
+        bucket_name=bucket_name,
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
+        s3_host=s3_host,
+        s3_port=s3_port,
+        ftp_host=ftp_host,
+        ftp_user=ftp_user,
+        ftp_pass=ftp_pass,
+        start_date=start_date,
+        end_date=end_date,
+        classification=classification,
+        return_field=return_field,
+        method=method,
+        min_observations=min_observations,
+        cluster=cluster,
+    )
+
+    if r is None:
+        return create_error_obbject(CORRELATION_MATRIX)
+
+    response = []
+    for index, row in r.reset_index().iterrows():
+        row_dict = {}
+        for column, value in row.items():
+            row_dict[str(column)] = None if pd.isna(value) else value
+        response.append(row_dict)
+    error_collector.clear_collector()
+    return OBBject(results=response, provider="open port")
+
+
+@router.command(
+    methods=["GET"],
+    examples=[
+        PythonEx(
+            description="How the correlation among constituents changed over time.",
+            code=[
+                'obb.oport.get_correlation_history(portfolio_name="test_e2e_stocksplits", start_date="2021-10-01", end_date="2021-11-05", rolling_window=20, source="filesystem", filesystem_folder="tests/test_attribution_md/test_portfolios")',
+            ],
+        )
+    ],
+)
+def get_correlation_history(
+    portfolio_name: Annotated[
+        str, Query(description="The name of the portfolio or index.", example="test_e2e_stocksplits")
+    ] = "test",
+    source: Annotated[
+        Literal["filesystem", "s3", "ftp"],
+        Query(description="The source of data.", example="filesystem"),
+    ] = "filesystem",
+    filesystem_folder: Annotated[
+        Optional[str], Query(description="Filesystem path where the portfolio is stored.", example=None)
+    ] = None,
+    bucket_name: Annotated[
+        Optional[str], Query(description="S3 bucket for the portfolio.", example=None)
+    ] = None,
+    access_key_id: Annotated[Optional[str], Query(description="S3 access key.", example=None)] = None,
+    secret_access_key: Annotated[Optional[str], Query(description="S3 secret key.", example=None)] = None,
+    s3_host: Annotated[Optional[str], Query(description="S3 host address.", example=None)] = None,
+    s3_port: Annotated[Optional[str], Query(description="S3 host port.", example=None)] = None,
+    ftp_host: Annotated[Optional[str], Query(description="FTP host name.", example=None)] = None,
+    ftp_user: Annotated[Optional[str], Query(description="FTP user name.", example=None)] = None,
+    ftp_pass: Annotated[Optional[str], Query(description="FTP password.", example=None)] = None,
+    start_date: Annotated[
+        Optional[str], Query(description="Start of the window, YYYY-MM-DD.", example=None)
+    ] = None,
+    end_date: Annotated[
+        Optional[str], Query(description="End of the window, YYYY-MM-DD.", example=None)
+    ] = None,
+    classification: Annotated[
+        str,
+        Query(
+            description="Pipe-separated fields to bucket by, e.g. 'sector'. Blank correlates the individual constituents.",
+            example="",
+        ),
+    ] = "",
+    return_field: Annotated[
+        str, Query(description="Which return to correlate.", example="return_hlds")
+    ] = "return_hlds",
+    method: Annotated[
+        Literal["pearson", "kendall", "spearman"],
+        Query(description="Correlation method.", example="pearson"),
+    ] = "pearson",
+    min_observations: Annotated[
+        int, Query(description="Minimum overlapping returns for a pair.", example=5)
+    ] = 5,
+    rolling_window: Annotated[
+        int, Query(description="Observations in the trailing window.", example=60)
+    ] = 60,
+) -> OBBject:
+    """Average pairwise correlation among the constituents, through time."""
+    r = get_correlation_history_logic(
+        portfolio_name=portfolio_name,
+        source=source,
+        filesystem_folder=filesystem_folder,
+        bucket_name=bucket_name,
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
+        s3_host=s3_host,
+        s3_port=s3_port,
+        ftp_host=ftp_host,
+        ftp_user=ftp_user,
+        ftp_pass=ftp_pass,
+        start_date=start_date,
+        end_date=end_date,
+        classification=classification,
+        return_field=return_field,
+        method=method,
+        min_observations=min_observations,
+        rolling_window=rolling_window,
+    )
+
+    if r is None:
+        return create_error_obbject(CORRELATION_HISTORY)
+
+    response = []
+    for index, row in r.iterrows():
+        row_dict = {}
+        for column, value in row.items():
+            row_dict[str(column)] = None if pd.isna(value) else value
+        response.append(row_dict)
+    error_collector.clear_collector()
+    return OBBject(results=response, provider="open port")
