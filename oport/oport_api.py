@@ -1178,6 +1178,50 @@ def get_portfolio_risk_logic(
 
 
 # Returns a dataframe containing the index constituents of a portfolio.
+def get_basic_avg_shares(quarterly_stmt, date):
+    """Shares as at `date`, or None when the statement does not say.
+
+    Yahoo has stopped carrying a "Basic Average Shares" row in the
+    quarterly income statement. This used to raise KeyError straight
+    through the caller's `except: continue`, which silently dropped
+    every constituent whose statement lacked it - the whole index, as
+    of the change. Missing data is not an error here: answer None and
+    let the caller fall back.
+    """
+    try:
+        quarterly_dates = sorted(quarterly_stmt.keys())
+    except Exception:
+        return None
+    for q_date in reversed(quarterly_dates):
+        if q_date <= date:
+            try:
+                value = quarterly_stmt[q_date]["Basic Average Shares"]
+            except (KeyError, IndexError, TypeError):
+                return None
+            return None if value is None or pd.isna(value) else value
+    return None
+
+def get_shares_outstanding(stock):
+    """The fallback share count, from whichever field still carries one.
+
+    Shares outstanding rather than the quarterly basic average: for a
+    market-cap weight it is the better number anyway, and it is what
+    Yahoo still publishes.
+    """
+    for read in (
+        lambda: stock.fast_info["shares"],
+        lambda: stock.info.get("sharesOutstanding"),
+        lambda: stock.info.get("impliedSharesOutstanding"),
+    ):
+        try:
+            value = read()
+        except Exception:
+            continue
+        if value:
+            return float(value)
+    return None
+
+
 def get_index_constituents(
     index_ticker: str,
     period: str,
@@ -1369,13 +1413,6 @@ def get_index_constituents(
         df = pd.DataFrame()
 
         # Helper function to get the most recent 'Basic Avg Shares' before a given date
-        def get_basic_avg_shares(quarterly_stmt, date):
-            quarterly_dates = sorted(quarterly_stmt.keys())
-            for q_date in reversed(quarterly_dates):
-                if q_date <= date:
-                    return quarterly_stmt[q_date]["Basic Average Shares"]
-            return None
-
         # Fetch data from Yahoo Finance for each ticker over the last 30 days
         cont = 0
 
@@ -1420,6 +1457,13 @@ def get_index_constituents(
                     history["Basic Avg Shares"] = history.index.map(
                         lambda date: get_basic_avg_shares(quarterly_stmt, date)
                     )
+                    # Nothing in the statement: fall back to shares
+                    # outstanding, otherwise every market cap is NaN and the
+                    # index has no weights at all.
+                    if history["Basic Avg Shares"].isna().all():
+                        shares = get_shares_outstanding(stock)
+                        if shares:
+                            history["Basic Avg Shares"] = shares
                     history["ccy"] = history.index.map(
                         lambda date: stock.fast_info["currency"]
                     )
@@ -1462,6 +1506,11 @@ def get_index_constituents(
         )
         df["date"] = pd.to_datetime(df.index)
         df.set_index("date", inplace=True)
+        # Market caps arrive as object dtype when any ticker reported none.
+        # Left that way the division below goes through numexpr's integer
+        # path, where a zero denominator raises ZeroDivisionError instead of
+        # giving inf - which surfaced as a bare "float division by zero".
+        df["Market Cap"] = pd.to_numeric(df["Market Cap"], errors="coerce")
         total_mkt_cap = (
             df.groupby("date")["Market Cap"]
             .sum()
@@ -1472,9 +1521,14 @@ def get_index_constituents(
         # Merge the total market cap back with the original DataFrame
         df = pd.merge(df, total_mkt_cap, on="date")
 
-        # Calculate weights
-        df["Weight"] = df["Market Cap"] / df["Total Market Cap"] * 100
-        df["FX Rates"] = df["Market Cap"] / df["Market Cap"]
+        # Calculate weights. A date on which no constituent reported a market
+        # cap has a zero total; weight it NaN rather than raising, so the rest
+        # of the series still builds and the empty dates drop out downstream.
+        safe_total = pd.to_numeric(df["Total Market Cap"], errors="coerce").replace(
+            0, float("nan")
+        )
+        df["Weight"] = df["Market Cap"] / safe_total * 100
+        df["FX Rates"] = df["Market Cap"] / df["Market Cap"].replace(0, float("nan"))
         df["quantity"] = df["quantity"] / 100000.0
         df["isin"] = df["ticker"]
 
