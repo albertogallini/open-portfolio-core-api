@@ -2343,8 +2343,11 @@ def _load_constituent_returns(
             holdings_files = const_and_utils.list_files(
                 config=config, input_folder=subfolder, prefix=prefix
             )
-    if not holdings_files:
-        raise ValueError(f"No holdings found for {portfolio_name}.")
+    # An empty list is not a failure: `list_files` deliberately excludes
+    # `<prefix>.csv`, the single consolidated file an index is stored as, and
+    # compute_performance_daily reads that file when given no per-holding
+    # files. Failing here rejected every index. A name that genuinely is not
+    # in storage falls out of the empty-frame check below instead.
 
     # A return needs the day before it, so start the load early and let
     # aggregate trim back to the window asked for.
@@ -2370,11 +2373,26 @@ def _load_constituent_returns(
         metrics=holdings.columns.tolist(),
     )
 
-    return functions_correlation.returns_matrix(
+    returns = functions_correlation.returns_matrix(
         holdings=holdings,
         buckets=buckets if classes else None,
         return_field=return_field,
     )
+
+    # A classification the dataset does not carry collapses to one group, and
+    # the generic "fewer than two constituents" that follows points at the
+    # returns rather than at the field that caused it. Indexes in particular
+    # often carry only ccy and securityType.
+    if classes and returns.shape[1] < 2:
+        raise ValueError(
+            "Bucketing {} by '{}' produced {} group(s), so there is nothing to "
+            "correlate. Check that the dataset carries that field - many "
+            "indexes only have currency and security type.".format(
+                portfolio_name, classification, returns.shape[1]
+            )
+        )
+
+    return returns
 
 
 def get_correlation_matrix_logic(
