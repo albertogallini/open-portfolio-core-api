@@ -31,6 +31,8 @@
 | 10 | `construct_portfolio` | Builds a regime-aware, transaction-cost-aware target portfolio over a universe (index constituents or existing portfolio holdings). Maps the current regime's conditional factor moments onto each name via its Barra-style factor exposures, then solves a long-only mean-variance problem with optional name-count and weight caps. Requires both `risk_model.pkl` and `regime_model.pkl`. | Universe name (holdings prefix); risk + regime models; optional date, `target_n`, `max_weight`, `transaction_cost_bps`, `risk_aversion` | DataFrame indexed by ticker: `weight`, `prev_weight`, `trade`, `expected_return_regime`, `regime_id`, `regime_confidence`, `expected_hold_days` |
 | 11 | `get_portfolio_tree_risk` | Euler risk-contribution decomposition as of a given date. For each holding it computes standalone volatility (total, factor, idiosyncratic) and its Euler contribution to portfolio risk (`RC_vol`, `RC_pct`). Security rows sum exactly to the portfolio total (Euler's theorem). The portfolio summary row is identical to `get_portfolio_risk` output. Requires `risk_model.pkl`. | Portfolio holdings; `risk_model.pkl`; optional date, confidence level, horizon, and market value | DataFrame with one row per holding + `portfolio` summary row: `weight`, `total_vol`, `factor_vol`, `idio_vol`, `factor_share`, `RC_vol`, `RC_pct`; portfolio row also carries `total_var`, `sigma_daily`, `sigma_horizon`, `VaR_pct` |
 | 12 | `get_factor_attribution` | Historical factor-based return attribution. Decomposes daily portfolio holdings returns into individual factor return components ($\beta_{p, k} \cdot f_{k}$), total factor return, and excess return ($\text{holdings return} - \sum \text{factor returns}$). Computes multi-period Cariño accumulated linked returns (`acc_` prefix) across all factors and excess return. Requires `risk_model.pkl`. | Portfolio holdings; `risk_model.pkl`; optional `start_date` and `end_date` | DataFrame indexed by date: `return_hlds` / `holdings_return`, `factor_return`, `excess_return`, individual factor columns ($k$), and Cariño linked counterparts (`acc_return_hlds`, `acc_factor_return`, `acc_excess_return`, `acc_<factor>`) |
+| 13 | `get_correlation_matrix` | Correlation map of the constituents' returns over a window — the point-in-time picture of how they moved together. With a `classification` it correlates the buckets that `aggregate` builds rather than the individual names. Rows and columns are ordered by hierarchical clustering on $1 - \rho$ by default, so groups that move together are adjacent and the block structure is visible. Constituents with fewer than `min_observations` overlapping returns are dropped rather than returned as NaN. | Portfolio or index holdings; optional `start_date`, `end_date`, `classification`, `return_field`, `method` (`pearson`/`kendall`/`spearman`), `min_observations`, `cluster` | Square DataFrame indexed by `name`, one row and column per constituent (or bucket), values in $[-1, 1]$ with a unit diagonal |
+| 14 | `get_correlation_history` | How that map changed: the average pairwise correlation among the constituents through a trailing window, reported with the range around it — a mean near zero means something different when the pairs are clustered than when they span $-1$ to $1$. Accepts the same `classification` for bucket-level correlation. | Portfolio or index holdings; `rolling_window`; optional `start_date`, `end_date`, `classification`, `return_field`, `method`, `min_observations` | DataFrame per date: `avg_correlation`, `min_correlation`, `max_correlation`, `names`, `pairs` |
 
 ---
 
@@ -380,6 +382,62 @@ print(security_rows.nlargest(10, "RC_pct"))
 ```
 
 **Pipeline dependency:** run `risk_calibration` first to generate `risk_model.pkl`.
+
+---
+
+### 13. Correlation Map
+
+How the constituents of a portfolio or index moved together over a window. Leave `classification` blank to correlate the individual names; set it to correlate the buckets instead — the same bucketing the holdings and totals commands use.
+
+The matrix is square and symmetric with a unit diagonal. By default the names are reordered by hierarchical clustering on $1 - \rho$: in the natural order the blocks that carry the meaning are scattered across the grid, and clustering puts them next to each other. Pass `cluster=False` to keep the input order.
+
+```python
+from openbb import obb
+
+# Point-in-time map, one row and column per constituent
+df = obb.oport.get_correlation_matrix(
+    portfolio_name="my_portfolio",
+    start_date="2025-10-01",
+    end_date="2026-01-07",
+    source="filesystem",
+    filesystem_folder="./portfolios",
+).to_df()
+
+# Bucketed: correlate sectors rather than names
+by_sector = obb.oport.get_correlation_matrix(
+    portfolio_name="my_portfolio",
+    start_date="2025-10-01",
+    end_date="2026-01-07",
+    classification="sector",
+    source="filesystem",
+    filesystem_folder="./portfolios",
+).to_df()
+```
+
+Returns are taken from the ordinary performance path, so they are the same numbers `holdings` and `portfolio_totals` report. `return_field` defaults to `return_hlds` — the return of the positions held, which is the constituent's own behaviour; `return` folds in the effect of trading during the period, which is a property of the portfolio's activity rather than of the instrument.
+
+---
+
+### 14. Correlation History
+
+The same returns reduced to one number per date: the mean off-diagonal correlation over the trailing `rolling_window` observations, with the widest pair either side of it.
+
+```python
+from openbb import obb
+
+df = obb.oport.get_correlation_history(
+    portfolio_name="my_portfolio",
+    start_date="2025-10-01",
+    end_date="2026-01-07",
+    rolling_window=30,
+    source="filesystem",
+    filesystem_folder="./portfolios",
+).to_df()
+
+print(df[["date", "avg_correlation", "min_correlation", "max_correlation"]].tail())
+```
+
+Rising average correlation means the constituents are moving as one, which is when diversification stops working — the reason to watch it alongside the map rather than only at a point in time.
 
 ---
 
