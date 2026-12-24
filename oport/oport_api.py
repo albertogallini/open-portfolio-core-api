@@ -39,6 +39,8 @@ REGIME_SUMMARY = "REGIME_SUMMARY"
 PORTFOLIO_CONSTRUCTION = "PORTFOLIO_CONSTRUCTION"
 PORTFOLIO_TREE_RISK = "PORTFOLIO_TREE_RISK"
 FACTOR_ATTRIBUTION = "FACTOR_ATTRIBUTION"
+CORRELATION_MATRIX = "CORRELATION_MATRIX"
+CORRELATION_HISTORY = "CORRELATION_HISTORY"
 
 # API Names
 ApiNames = {
@@ -55,6 +57,8 @@ ApiNames = {
     PORTFOLIO_CONSTRUCTION: "PORTFOLIO CONSTRUCTION",
     PORTFOLIO_TREE_RISK: "PORTFOLIO TREE RISK",
     FACTOR_ATTRIBUTION: "FACTOR ATTRIBUTION",
+    CORRELATION_MATRIX: "CORRELATION MATRIX",
+    CORRELATION_HISTORY: "CORRELATION HISTORY",
 }
 
 RISK_MODEL_FILE = "risk_model.pkl"
@@ -1174,6 +1178,50 @@ def get_portfolio_risk_logic(
 
 
 # Returns a dataframe containing the index constituents of a portfolio.
+def get_basic_avg_shares(quarterly_stmt, date):
+    """Shares as at `date`, or None when the statement does not say.
+
+    Yahoo has stopped carrying a "Basic Average Shares" row in the
+    quarterly income statement. This used to raise KeyError straight
+    through the caller's `except: continue`, which silently dropped
+    every constituent whose statement lacked it - the whole index, as
+    of the change. Missing data is not an error here: answer None and
+    let the caller fall back.
+    """
+    try:
+        quarterly_dates = sorted(quarterly_stmt.keys())
+    except Exception:
+        return None
+    for q_date in reversed(quarterly_dates):
+        if q_date <= date:
+            try:
+                value = quarterly_stmt[q_date]["Basic Average Shares"]
+            except (KeyError, IndexError, TypeError):
+                return None
+            return None if value is None or pd.isna(value) else value
+    return None
+
+def get_shares_outstanding(stock):
+    """The fallback share count, from whichever field still carries one.
+
+    Shares outstanding rather than the quarterly basic average: for a
+    market-cap weight it is the better number anyway, and it is what
+    Yahoo still publishes.
+    """
+    for read in (
+        lambda: stock.fast_info["shares"],
+        lambda: stock.info.get("sharesOutstanding"),
+        lambda: stock.info.get("impliedSharesOutstanding"),
+    ):
+        try:
+            value = read()
+        except Exception:
+            continue
+        if value:
+            return float(value)
+    return None
+
+
 def get_index_constituents(
     index_ticker: str,
     period: str,
@@ -1365,13 +1413,6 @@ def get_index_constituents(
         df = pd.DataFrame()
 
         # Helper function to get the most recent 'Basic Avg Shares' before a given date
-        def get_basic_avg_shares(quarterly_stmt, date):
-            quarterly_dates = sorted(quarterly_stmt.keys())
-            for q_date in reversed(quarterly_dates):
-                if q_date <= date:
-                    return quarterly_stmt[q_date]["Basic Average Shares"]
-            return None
-
         # Fetch data from Yahoo Finance for each ticker over the last 30 days
         cont = 0
 
@@ -1416,6 +1457,13 @@ def get_index_constituents(
                     history["Basic Avg Shares"] = history.index.map(
                         lambda date: get_basic_avg_shares(quarterly_stmt, date)
                     )
+                    # Nothing in the statement: fall back to shares
+                    # outstanding, otherwise every market cap is NaN and the
+                    # index has no weights at all.
+                    if history["Basic Avg Shares"].isna().all():
+                        shares = get_shares_outstanding(stock)
+                        if shares:
+                            history["Basic Avg Shares"] = shares
                     history["ccy"] = history.index.map(
                         lambda date: stock.fast_info["currency"]
                     )
@@ -1458,6 +1506,11 @@ def get_index_constituents(
         )
         df["date"] = pd.to_datetime(df.index)
         df.set_index("date", inplace=True)
+        # Market caps arrive as object dtype when any ticker reported none.
+        # Left that way the division below goes through numexpr's integer
+        # path, where a zero denominator raises ZeroDivisionError instead of
+        # giving inf - which surfaced as a bare "float division by zero".
+        df["Market Cap"] = pd.to_numeric(df["Market Cap"], errors="coerce")
         total_mkt_cap = (
             df.groupby("date")["Market Cap"]
             .sum()
@@ -1468,9 +1521,14 @@ def get_index_constituents(
         # Merge the total market cap back with the original DataFrame
         df = pd.merge(df, total_mkt_cap, on="date")
 
-        # Calculate weights
-        df["Weight"] = df["Market Cap"] / df["Total Market Cap"] * 100
-        df["FX Rates"] = df["Market Cap"] / df["Market Cap"]
+        # Calculate weights. A date on which no constituent reported a market
+        # cap has a zero total; weight it NaN rather than raising, so the rest
+        # of the series still builds and the empty dates drop out downstream.
+        safe_total = pd.to_numeric(df["Total Market Cap"], errors="coerce").replace(
+            0, float("nan")
+        )
+        df["Weight"] = df["Market Cap"] / safe_total * 100
+        df["FX Rates"] = df["Market Cap"] / df["Market Cap"].replace(0, float("nan"))
         df["quantity"] = df["quantity"] / 100000.0
         df["isin"] = df["ticker"]
 
@@ -2209,3 +2267,254 @@ def get_factor_attribution_logic(
 
 get_portfolio_factor_attribution_logic = get_factor_attribution_logic
 
+
+# --------------------------------------------------------------- correlation ---
+
+
+def _load_constituent_returns(
+    portfolio_name: str,
+    source: str,
+    filesystem_folder: Optional[str],
+    bucket_name: Optional[str],
+    access_key_id: Optional[str],
+    secret_access_key: Optional[str],
+    s3_host: Optional[str],
+    s3_port: Optional[str],
+    ftp_host: Optional[str],
+    ftp_user: Optional[str],
+    ftp_pass: Optional[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+    classification: str,
+    return_field: str,
+) -> pd.DataFrame:
+    """Daily returns per constituent, or per bucket when classified.
+
+    Goes through the ordinary performance path - compute_performance_daily and
+    aggregate - so the returns correlated here are the same numbers the
+    holdings and totals endpoints report, bucketing included.
+    """
+    import datetime as _datetime
+
+    from .functions import functions_correlation
+
+    folder = (filesystem_folder or "").replace("|", "/")
+
+    classes = classification.split("|") if classification else None
+
+    dt_start = pd.to_datetime(start_date).date() if start_date else None
+    dt_end = pd.to_datetime(end_date).date() if end_date else None
+
+    config = const_and_utils.Config(
+        source=source,
+        filesystem_folder=folder,
+        output_file_name=portfolio_name,
+        bucket_name=bucket_name,
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
+        s3_host=s3_host,
+        s3_port=s3_port,
+        ftp_host=ftp_host,
+        ftp_user=ftp_user,
+        ftp_pass=ftp_pass,
+    )
+    config.validate()
+
+    prefix = portfolio_name + "_" + const_and_utils.DAILY_HOLDINGS_PREFIX
+    holdings_files = const_and_utils.list_files(
+        config=config, input_folder=folder, prefix=prefix
+    )
+    if not holdings_files:
+        subfolder = os.path.join(folder, portfolio_name)
+        if os.path.exists(subfolder) and os.path.isdir(subfolder):
+            config = const_and_utils.Config(
+                source=source,
+                filesystem_folder=subfolder,
+                output_file_name=portfolio_name,
+                bucket_name=bucket_name,
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                s3_host=s3_host,
+                s3_port=s3_port,
+                ftp_host=ftp_host,
+                ftp_user=ftp_user,
+                ftp_pass=ftp_pass,
+            )
+            holdings_files = const_and_utils.list_files(
+                config=config, input_folder=subfolder, prefix=prefix
+            )
+    # An empty list is not a failure: `list_files` deliberately excludes
+    # `<prefix>.csv`, the single consolidated file an index is stored as, and
+    # compute_performance_daily reads that file when given no per-holding
+    # files. Failing here rejected every index. A name that genuinely is not
+    # in storage falls out of the empty-frame check below instead.
+
+    # A return needs the day before it, so start the load early and let
+    # aggregate trim back to the window asked for.
+    buffered = dt_start - _datetime.timedelta(days=15) if dt_start else None
+
+    holdings = functions_performance_daily.compute_performance_daily(
+        config=config,
+        prefix=prefix,
+        start_date=buffered,
+        end_date=dt_end,
+        holdings_files=holdings_files,
+        classification=classes,
+    )
+    if holdings.empty:
+        raise ValueError(f"No performance data found for {portfolio_name}.")
+
+    holdings, _, buckets = functions_aggregation.aggregate(
+        portfolio_daily_fields=holdings,
+        classification=classes,
+        start_date=dt_start,
+        end_date=dt_end,
+        time_aggregation=False,
+        metrics=holdings.columns.tolist(),
+    )
+
+    returns = functions_correlation.returns_matrix(
+        holdings=holdings,
+        buckets=buckets if classes else None,
+        return_field=return_field,
+    )
+
+    # A classification the dataset does not carry collapses to one group, and
+    # the generic "fewer than two constituents" that follows points at the
+    # returns rather than at the field that caused it. Indexes in particular
+    # often carry only ccy and securityType.
+    if classes and returns.shape[1] < 2:
+        raise ValueError(
+            "Bucketing {} by '{}' produced {} group(s), so there is nothing to "
+            "correlate. Check that the dataset carries that field - many "
+            "indexes only have currency and security type.".format(
+                portfolio_name, classification, returns.shape[1]
+            )
+        )
+
+    return returns
+
+
+def get_correlation_matrix_logic(
+    portfolio_name: str,
+    source: str = "filesystem",
+    filesystem_folder: Optional[str] = None,
+    bucket_name: Optional[str] = None,
+    access_key_id: Optional[str] = None,
+    secret_access_key: Optional[str] = None,
+    s3_host: Optional[str] = None,
+    s3_port: Optional[str] = None,
+    ftp_host: Optional[str] = None,
+    ftp_user: Optional[str] = None,
+    ftp_pass: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    classification: str = "",
+    return_field: str = "return_hlds",
+    method: str = "pearson",
+    min_observations: int = 5,
+    cluster: bool = True,
+) -> Optional[pd.DataFrame]:
+    """Correlation map of a portfolio's or index's constituent returns.
+
+    One square matrix over the window: the point-in-time picture of how the
+    constituents moved together. Pass a `classification` (pipe separated, as
+    elsewhere) to correlate the buckets instead of the individual names.
+
+    `cluster` orders the names by hierarchical clustering on 1 - rho, so that
+    groups which move together are adjacent and the block structure is
+    visible; set it False to keep the natural order.
+    """
+    err_collector = error_collector.get_collector()
+    try:
+        from .functions import functions_correlation
+
+        returns = _load_constituent_returns(
+            portfolio_name=portfolio_name,
+            source=source,
+            filesystem_folder=filesystem_folder,
+            bucket_name=bucket_name,
+            access_key_id=access_key_id,
+            secret_access_key=secret_access_key,
+            s3_host=s3_host,
+            s3_port=s3_port,
+            ftp_host=ftp_host,
+            ftp_user=ftp_user,
+            ftp_pass=ftp_pass,
+            start_date=start_date,
+            end_date=end_date,
+            classification=classification,
+            return_field=return_field,
+        )
+        return functions_correlation.correlation_matrix(
+            returns=returns,
+            method=method,
+            min_observations=min_observations,
+            cluster=cluster,
+        )
+    except Exception as err_msg:
+        err_collector.record_error(
+            operation_name=ApiNames[CORRELATION_MATRIX], error_details=str(err_msg)
+        )
+        return None
+
+
+def get_correlation_history_logic(
+    portfolio_name: str,
+    source: str = "filesystem",
+    filesystem_folder: Optional[str] = None,
+    bucket_name: Optional[str] = None,
+    access_key_id: Optional[str] = None,
+    secret_access_key: Optional[str] = None,
+    s3_host: Optional[str] = None,
+    s3_port: Optional[str] = None,
+    ftp_host: Optional[str] = None,
+    ftp_user: Optional[str] = None,
+    ftp_pass: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    classification: str = "",
+    return_field: str = "return_hlds",
+    method: str = "pearson",
+    rolling_window: int = 60,
+    min_observations: int = 5,
+) -> Optional[pd.DataFrame]:
+    """How the correlation map changed: average pairwise correlation over time.
+
+    The same returns as `get_correlation_matrix_logic`, reduced to one number
+    per date - the mean off-diagonal correlation over the trailing
+    `rolling_window` - with the range around it, since an average hides
+    whether the pairs are tightly clustered or spread.
+    """
+    err_collector = error_collector.get_collector()
+    try:
+        from .functions import functions_correlation
+
+        returns = _load_constituent_returns(
+            portfolio_name=portfolio_name,
+            source=source,
+            filesystem_folder=filesystem_folder,
+            bucket_name=bucket_name,
+            access_key_id=access_key_id,
+            secret_access_key=secret_access_key,
+            s3_host=s3_host,
+            s3_port=s3_port,
+            ftp_host=ftp_host,
+            ftp_user=ftp_user,
+            ftp_pass=ftp_pass,
+            start_date=start_date,
+            end_date=end_date,
+            classification=classification,
+            return_field=return_field,
+        )
+        return functions_correlation.correlation_history(
+            returns=returns,
+            window=rolling_window,
+            method=method,
+            min_observations=min_observations,
+        )
+    except Exception as err_msg:
+        err_collector.record_error(
+            operation_name=ApiNames[CORRELATION_HISTORY], error_details=str(err_msg)
+        )
+        return None
