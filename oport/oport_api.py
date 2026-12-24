@@ -1,6 +1,6 @@
 """open_port router command example with POST and GET methods sharing encapsulated logic."""
 
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 import requests
 from bs4 import BeautifulSoup
 import yfinance as yf
@@ -1237,6 +1237,7 @@ def get_index_constituents(
     ftp_host: Optional[str],
     ftp_user: Optional[str],
     ftp_pass: Optional[str],
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> pd.DataFrame:
     try:
         err_collector = error_collector.get_collector()
@@ -1416,9 +1417,19 @@ def get_index_constituents(
         # Fetch data from Yahoo Finance for each ticker over the last 30 days
         cont = 0
 
-        for comp in components:
+        for position, comp in enumerate(components):
             raw_ticker = comp[0]
             exchange = comp[2] if len(comp) > 2 else ""
+
+            # Building an index means a price fetch per constituent, which for
+            # a large one runs for minutes with nothing to show for it. The
+            # callback lets a caller report which name is in hand; it is
+            # optional and never allowed to fail the build.
+            if progress_callback is not None:
+                try:
+                    progress_callback(position, len(components), raw_ticker)
+                except Exception:
+                    pass
             
             suffixes = [""]
             if exchange == "XETR": suffixes = [".DE"]
@@ -1500,6 +1511,11 @@ def get_index_constituents(
             if success:
                 cont += 1
 
+        if progress_callback is not None:
+            try:
+                progress_callback(len(components), len(components), "")
+            except Exception:
+                pass
 
         df.rename(
             columns={"Basic Avg Shares": "quantity", "Ticker": "ticker"}, inplace=True
