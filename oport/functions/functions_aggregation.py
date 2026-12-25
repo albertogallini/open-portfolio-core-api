@@ -374,6 +374,34 @@ def aggregate_metrics_on_single_period_snapshot(
             snapshot[m] * snapshot[fields.FIELD_EVAL_MKTVALUE_WEIGHTS_HLDS] / 100
         ).sum(skipna=True)
 
+    elif m == fields.FIELD_MTGE_FACTOR:
+        # A ratio, not an amount. Summed it would read 7.4 for a bucket of
+        # eight bonds; weighted by market value it reads "this bucket is 87%
+        # outstanding", which is the question anyone is actually asking.
+        weights = snapshot[fields.FIELD_EVAL_MKTVALUE_WEIGHTS_HLDS].sum(skipna=True)
+        if weights == 0 or np.isnan(weights):
+            return float("nan")
+        return (
+            snapshot[m] * snapshot[fields.FIELD_EVAL_MKTVALUE_WEIGHTS_HLDS]
+        ).sum(skipna=True) / weights
+
+    elif m in (
+        fields.RETURN_COMPONENT_FIELDS + fields.RETURN_COMPONENT_FIELDS_LCL_CCY
+    ):
+        # The income/paydown/price split. Weighted exactly as the holdings
+        # return is, but 0-based, so the three keep summing to it once they
+        # are rolled up to a bucket or to the portfolio.
+        if denom == 0:
+            return float("nan")
+        weighted = (
+            snapshot[m] * snapshot[fields.FIELD_EVAL_POSITION_BASIS_WEIGHTS]
+        ).sum(skipna=True)
+        if bucket and not np.isnan(denom_bucket_hlds):
+            if denom_bucket_hlds == 0:
+                return float("nan")
+            return weighted / denom_bucket_hlds
+        return weighted
+
     elif m in [
         fields.FIELD_EVAL_TRANSACTION_RETURN,
         fields.FIELD_EVAL_TRANSACTION_RETURN_LCL_CCY,
@@ -765,6 +793,11 @@ def adjust_returns_dataframe(hlds: pd.DataFrame) -> pd.DataFrame:
     if hlds.empty:
         return hlds
 
+    # Already 0-based, so only the scale changes.
+    for field in fields.RETURNS_0_BASE:
+        if field in hlds.columns:
+            hlds[field] = hlds[field] * 100
+
     # Adjust return fields in the portfolio_hlds dataframe
     for field in fields.RETURNS_1_BASE:
         if field in hlds.columns:
@@ -803,6 +836,10 @@ def adjust_returns_dicts(portfolio_r: dict, buckets_r: dict):
                 portfolio_r[key] = [
                     (v - 1) * 100 if v is not None else None for v in value
                 ]
+            elif key in fields.RETURNS_0_BASE:
+                portfolio_r[key] = [
+                    v * 100 if v is not None else None for v in value
+                ]
             else:
                 portfolio_r[key] = [v if v is not None else None for v in value]
 
@@ -821,6 +858,10 @@ def adjust_returns_dicts(portfolio_r: dict, buckets_r: dict):
                 ]:
                     buckets_r[bucket_name][key] = [
                         (v - 1) * 100 if v is not None else None for v in value
+                    ]
+                elif key in fields.RETURNS_0_BASE:
+                    buckets_r[bucket_name][key] = [
+                        v * 100 if v is not None else None for v in value
                     ]
                 else:
                     buckets_r[bucket_name][key] = [
