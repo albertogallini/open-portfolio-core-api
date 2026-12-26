@@ -195,11 +195,25 @@ BASIC_POSITON_DESCR_FIELDS = [
     FIELD_CLOSE,
 ]
 
+#: The market data the daily engine is built on.
+#:
+#: Optional does not mean secondary. A dividend, a split, an accrual and a
+#: paydown are all things an instrument either has or does not, and the model
+#: is defined in terms of all of them - an equity simply has no coupon in the
+#: same way a bond has no stock split. They are carried whenever the input
+#: provides them and defaulted away when it does not, so none of them has to
+#: be asked for by name.
 BASIC_MARKET_DATA_INPUT_FIELDS = [
     FIELD_CLOSE,
     FIELD_STOCK_SPLIT,
     FIELD_DIVIDENDS,
     FIELD_FX_RATES,
+    FIELD_ACCRUED_INTEREST,
+    FIELD_COUPON,
+    FIELD_MTGE_FACTOR,
+    FIELD_MTGE_PAYDOWN,
+    FIELD_MATURITY_DATE,
+    FIELD_CALL_DATE,
 ]
 
 BASIC_POSITION_FIELDS = [
