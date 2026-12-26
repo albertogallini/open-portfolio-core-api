@@ -593,6 +593,34 @@ def fetch_portfolio_prices(
     return pd.DataFrame()
 
 
+def _carried_columns(ticker_prices: pd.DataFrame, additional_fields: list) -> list:
+    """The columns to carry out of a price source, in a stable order.
+
+    Core market data is taken whenever the source has it rather than from a
+    fixed list, because which of it exists is a property of the instrument.
+    An equity from Yahoo arrives with dividends and splits; a bond from a
+    custom price file arrives with accrued interest, a coupon and a mortgage
+    factor instead. Neither has to be requested by name, and neither breaks
+    when the other's columns are missing - the engine defaults each absent
+    field away.
+
+    `additional_fields` remains for anything genuinely outside the model.
+    """
+    carried = ["Date"] + [
+        column
+        for column in fields.BASIC_MARKET_DATA_INPUT_FIELDS
+        if column in ticker_prices.columns
+    ]
+    # An additional field that is already core must not be taken twice:
+    # a duplicated name selects a two-column frame and breaks the merge.
+    carried += [
+        column
+        for column in additional_fields
+        if column in ticker_prices.columns and column not in carried
+    ]
+    return carried
+
+
 def fetch_equity_ticker_data(
     config: const_and_utils.Config,
     ticker: str,
@@ -807,14 +835,7 @@ def fetch_equity_ticker_data(
             ticker_prices.loc[ticker_prices.index[-1], fields.FIELD_CLOSE] = last_value
             t_p = (
                 ticker_prices[
-                    [
-                        "Date",
-                        fields.FIELD_CLOSE,
-                        fields.FIELD_FX_RATES,
-                        fields.FIELD_DIVIDENDS,
-                        fields.FIELD_STOCK_SPLIT,
-                    ]
-                    + additional_fields
+                    _carried_columns(ticker_prices, additional_fields)
                 ]
                 .rename(columns={"Date": fields.FIELD_DATE})
                 .sort_values(by=fields.FIELD_DATE)
@@ -822,8 +843,7 @@ def fetch_equity_ticker_data(
         else:
             t_p = (
                 ticker_prices[
-                    ["Date", fields.FIELD_CLOSE, fields.FIELD_FX_RATES]
-                    + additional_fields
+                    _carried_columns(ticker_prices, additional_fields)
                 ]
                 .rename(columns={"Date": fields.FIELD_DATE})
                 .sort_values(by=fields.FIELD_DATE)

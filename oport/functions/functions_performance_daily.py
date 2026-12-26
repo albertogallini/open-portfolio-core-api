@@ -7,6 +7,7 @@ from datetime import datetime
 from oport.ticker_resolver import *
 from oport.metadata.asset_types import *
 from oport import error_collector
+from oport.functions import functions_fixed_income
 
 
 def compute_transaction_pnl(
@@ -158,9 +159,11 @@ def compute_return(p: pd.DataFrame, daycount: int) -> None:
                 )
                 / p.loc[daycount, fields.FIELD_EVAL_POSITION_BASIS_LCL_CCY]
             ) + 1
+            compute_return_components(p, daycount)
         else:
             p.at[daycount, fields.FIELD_EVAL_RETURN_HLDS] = 1.0
             p.at[daycount, fields.FIELD_EVAL_RETURN_HLDS_LCL_CCY] = 1.0
+            zero_return_components(p, daycount)
     else:
         p.at[daycount, fields.FIELD_EVAL_RETURN] = 1.0
         p.at[daycount, fields.FIELD_EVAL_RETURN_LCL_CCY] = 1.0
@@ -169,6 +172,55 @@ def compute_return(p: pd.DataFrame, daycount: int) -> None:
         p.at[daycount, fields.FIELD_EVAL_RETURN_HLDS_LCL_CCY] = 1.0
         p.at[daycount, fields.FIELD_EVAL_TRANSACTION_RETURN_LCL_CCY] = 1.0
         p.at[daycount, fields.FIELD_EVAL_TRANSACTION_RETURN] = 1.0
+        zero_return_components(p, daycount)
+
+
+def zero_return_components(p: pd.DataFrame, daycount: int) -> None:
+    """No basis, no decomposition. Zero, not 1.0: these are 0-based."""
+    for component in (
+        fields.RETURN_COMPONENT_FIELDS + fields.RETURN_COMPONENT_FIELDS_LCL_CCY
+    ):
+        p.at[daycount, component] = 0.0
+
+
+def compute_return_components(p: pd.DataFrame, daycount: int) -> None:
+    """Split the holdings return into income, paydown and price.
+
+    Each is its own PnL over the same position basis the holdings return uses,
+    and all three are 0-based so they add up rather than compound:
+
+        income + paydown + price == return_hlds - 1
+
+    They are deliberately computed from their own PnL rather than one being
+    taken as the residual of the others. A residual would make the identity
+    true by construction and hide an error in the two it was derived from;
+    computed independently, the identity is a real assertion, and the tests
+    check it holds for every instrument on every day.
+    """
+    basis = p.loc[daycount, fields.FIELD_EVAL_POSITION_BASIS]
+    basis_lcl = p.loc[daycount, fields.FIELD_EVAL_POSITION_BASIS_LCL_CCY]
+
+    for component, pnl in (
+        (fields.FIELD_EVAL_INCOME_RETURN, fields.FIELD_EVAL_INCOME_PNL),
+        (fields.FIELD_EVAL_PAYDOWN_RETURN, fields.FIELD_EVAL_PAYDOWN_PNL),
+        (fields.FIELD_EVAL_PRICE_RETURN, fields.FIELD_EVAL_PRICE_PNL),
+    ):
+        p.at[daycount, component] = p.loc[daycount, pnl] / basis
+
+    if basis_lcl == 0:
+        for component in fields.RETURN_COMPONENT_FIELDS_LCL_CCY:
+            p.at[daycount, component] = 0.0
+        return
+
+    for component, pnl in (
+        (fields.FIELD_EVAL_INCOME_RETURN_LCL_CCY, fields.FIELD_EVAL_INCOME_PNL_LCL_CCY),
+        (
+            fields.FIELD_EVAL_PAYDOWN_RETURN_LCL_CCY,
+            fields.FIELD_EVAL_PAYDOWN_PNL_LCL_CCY,
+        ),
+        (fields.FIELD_EVAL_PRICE_RETURN_LCL_CCY, fields.FIELD_EVAL_PRICE_PNL_LCL_CCY),
+    ):
+        p.at[daycount, component] = p.loc[daycount, pnl] / basis_lcl
 
 
 def set_mark2market(p: pd.DataFrame, daycount: int) -> None:
@@ -220,13 +272,22 @@ def performance_daily_single_position(
         has_split = True
         p[fields.FIELD_STOCK_SPLIT] = p[fields.FIELD_STOCK_SPLIT].ffill()
 
+    # Fixed income terms. Always present after this call - an instrument with
+    # no bond data gets factor 1 and zeroes, which collapses every term below
+    # back to the equity arithmetic.
+    functions_fixed_income.prepare(p, str(p.at[0, fields.FIELD_TICKER]))
+
     for r in p.iterrows():
 
         # position inception:
         if daycount == 0:
-            p[fields.FIELD_EVAL_MKTVALUE_LCL_CCY] = (
-                float(p.at[daycount, fields.FIELD_EVAL_QUANTITY])
+            # Dirty value: prices are clean, so accrued is added back here.
+            p[fields.FIELD_EVAL_MKTVALUE_LCL_CCY] = float(
+                p.at[daycount, fields.FIELD_EVAL_QUANTITY]
+            ) * (
+                p.at[daycount, fields.FIELD_MTGE_FACTOR]
                 * p.at[daycount, fields.FIELD_CLOSE]
+                + p.at[daycount, fields.FIELD_ACCRUED_INTEREST]
             )
             p[fields.FIELD_EVAL_MKTVALUE_BOD_LCL_CCY] = 0.0
             p[fields.FIELD_EVAL_MKTVALUE_EOD_LCL_CCY] = 0.0
@@ -254,6 +315,30 @@ def performance_daily_single_position(
             p[fields.FIELD_EVAL_RETURN] = 1.0
             p[fields.FIELD_EVAL_CCY_RETURN] = 1.0
 
+            # The holdings return splits into income, paydown and price. All
+            # three are 0-based and additive, like the attribution effects.
+            for component in (
+                fields.FIELD_EVAL_PAYDOWN_PNL,
+                fields.FIELD_EVAL_PAYDOWN_PNL_LCL_CCY,
+                fields.FIELD_EVAL_PRICE_PNL,
+                fields.FIELD_EVAL_PRICE_PNL_LCL_CCY,
+                fields.FIELD_EVAL_COUPON_CASH,
+                fields.FIELD_EVAL_COUPON_CASH_LCL_CCY,
+                fields.FIELD_EVAL_PAYDOWN_CASH,
+                fields.FIELD_EVAL_PAYDOWN_CASH_LCL_CCY,
+            ) + tuple(fields.RETURN_COMPONENT_FIELDS) + tuple(
+                fields.RETURN_COMPONENT_FIELDS_LCL_CCY
+            ):
+                p[component] = 0.0
+
+            p[fields.FIELD_EVAL_ACCRUED_VALUE_LCL_CCY] = float(
+                p.at[daycount, fields.FIELD_EVAL_QUANTITY]
+            ) * p.at[daycount, fields.FIELD_ACCRUED_INTEREST]
+            p[fields.FIELD_EVAL_ACCRUED_VALUE] = (
+                p[fields.FIELD_EVAL_ACCRUED_VALUE_LCL_CCY]
+                * p.at[daycount, fields.FIELD_FX_RATES]
+            )
+
             set_mark2market(p, daycount)
             compute_transaction_pnl(p, daycount, transactions)
             compute_return(p, daycount)
@@ -268,30 +353,42 @@ def performance_daily_single_position(
                 / p.at[daycount + 1, fields.FIELD_STOCK_SPLIT]
             )
 
-        p.at[daycount, fields.FIELD_EVAL_MKTVALUE_LCL_CCY] = (
-            float(p.at[daycount, fields.FIELD_EVAL_QUANTITY])
-            * p.at[daycount, fields.FIELD_CLOSE]
-        )
+        # Fixed income terms for the day. Factor and accrued are states, read
+        # at both ends of the day; coupon and paydown are events, read today.
+        # All four are per unit of the original notional, so the factor is
+        # applied to the price alone and never to the cash.
+        qty_bod = float(p.at[daycount - 1, fields.FIELD_EVAL_QUANTITY])
+        factor_t = p.at[daycount, fields.FIELD_MTGE_FACTOR]
+        factor_bod = p.at[daycount - 1, fields.FIELD_MTGE_FACTOR]
+        accrued_t = p.at[daycount, fields.FIELD_ACCRUED_INTEREST]
+        accrued_bod = p.at[daycount - 1, fields.FIELD_ACCRUED_INTEREST]
+        coupon_t = p.at[daycount, fields.FIELD_COUPON]
+        paydown_t = p.at[daycount, fields.FIELD_MTGE_PAYDOWN]
+        close_t = p.at[daycount, fields.FIELD_CLOSE]
+        close_bod = p.at[daycount - 1, fields.FIELD_CLOSE]
+        dividends_t = p.at[daycount, fields.FIELD_DIVIDENDS]
+        fx_t = p.at[daycount, fields.FIELD_FX_RATES]
+        fx_bod = p.at[daycount - 1, fields.FIELD_FX_RATES]
+        surviving = split_adj_factor_eod * factor_t
 
-        p.at[daycount, fields.FIELD_EVAL_MKTVALUE_BOD_LCL_CCY] = (
-            float(p.at[daycount - 1, fields.FIELD_EVAL_QUANTITY])
-            * p.at[daycount - 1, fields.FIELD_CLOSE]
+        p.at[daycount, fields.FIELD_EVAL_MKTVALUE_LCL_CCY] = float(
+            p.at[daycount, fields.FIELD_EVAL_QUANTITY]
+        ) * (factor_t * close_t + accrued_t)
+
+        p.at[daycount, fields.FIELD_EVAL_MKTVALUE_BOD_LCL_CCY] = qty_bod * (
+            factor_bod * close_bod + accrued_bod
         )
 
         p[fields.FIELD_EVAL_M2M_BOD_LCL_CCY] = p[fields.FIELD_EVAL_MKTVALUE_BOD_LCL_CCY]
 
-        p.at[daycount, fields.FIELD_EVAL_MKTVALUE_EOD_LCL_CCY] = (
-            float(p.at[daycount - 1, fields.FIELD_EVAL_QUANTITY])
-            * split_adj_factor_eod
-            * (
-                p.at[daycount, fields.FIELD_CLOSE]
-                + p.at[daycount, fields.FIELD_DIVIDENDS]
-            )
+        # Everything the position is worth or has thrown off by the close:
+        # the surviving principal at today's dirty price, plus the cash.
+        p.at[daycount, fields.FIELD_EVAL_MKTVALUE_EOD_LCL_CCY] = qty_bod * (
+            surviving * (close_t + dividends_t) + accrued_t + coupon_t + paydown_t
         )
 
-        p.at[daycount, fields.FIELD_EVAL_POSITION_BASIS_LCL_CCY] = (
-            float(p.at[daycount - 1, fields.FIELD_EVAL_QUANTITY])
-            * p.at[daycount - 1, fields.FIELD_CLOSE]
+        p.at[daycount, fields.FIELD_EVAL_POSITION_BASIS_LCL_CCY] = qty_bod * (
+            factor_bod * close_bod + accrued_bod
         )
 
         p.at[daycount, fields.FIELD_EVAL_TOTAL_RETURN_BASIS_LCL_CCY] = p.at[
@@ -302,11 +399,56 @@ def performance_daily_single_position(
             p.loc[daycount, fields.FIELD_EVAL_MKTVALUE_EOD_LCL_CCY]
             - p.loc[daycount, fields.FIELD_EVAL_MKTVALUE_BOD_LCL_CCY]
         )
-        p.at[daycount, fields.FIELD_EVAL_INCOME_PNL_LCL_CCY] = (
-            float(p.at[daycount - 1, fields.FIELD_EVAL_QUANTITY])
-            * split_adj_factor_eod
-            * p.at[daycount, fields.FIELD_DIVIDENDS]
+
+        # --- the three-way split of that PnL -----------------------------
+        #
+        # Income is what the position earned by being held: the day's accrual
+        # plus any cash paid. A coupon date nets to the final day of accrual,
+        # because the accrued it releases is cancelled by the cash.
+        p.at[daycount, fields.FIELD_EVAL_INCOME_PNL_LCL_CCY] = qty_bod * (
+            surviving * dividends_t + accrued_t - accrued_bod + coupon_t
         )
+
+        # Paydown is the pull to par on the principal redeemed today. Carried
+        # at yesterday's price and repaid at par, a bond below par books a
+        # gain here - and at par it books nothing, which is the point.
+        p.at[daycount, fields.FIELD_EVAL_PAYDOWN_PNL_LCL_CCY] = qty_bod * (
+            paydown_t - (factor_bod - surviving) * close_bod
+        )
+
+        # Price is the move in the clean price of what is still outstanding.
+        p.at[daycount, fields.FIELD_EVAL_PRICE_PNL_LCL_CCY] = (
+            qty_bod * surviving * (close_t - close_bod)
+        )
+
+        # --- the same three in base currency -----------------------------
+        #
+        # Each component is split into what it is worth at the close and what
+        # it was worth at the open, and the two halves are converted at their
+        # own day's rate. That is how the total PnL is already built, so the
+        # components keep summing to it once FX moves.
+        p.at[daycount, fields.FIELD_EVAL_INCOME_PNL] = qty_bod * (
+            (surviving * dividends_t + accrued_t + coupon_t) * fx_t
+            - accrued_bod * fx_bod
+        )
+        p.at[daycount, fields.FIELD_EVAL_PAYDOWN_PNL] = qty_bod * (
+            paydown_t * fx_t - (factor_bod - surviving) * close_bod * fx_bod
+        )
+        p.at[daycount, fields.FIELD_EVAL_PRICE_PNL] = (
+            qty_bod * surviving * (close_t * fx_t - close_bod * fx_bod)
+        )
+
+        # --- the cash itself, for the ledger -----------------------------
+        p.at[daycount, fields.FIELD_EVAL_ACCRUED_VALUE_LCL_CCY] = (
+            float(p.at[daycount, fields.FIELD_EVAL_QUANTITY]) * accrued_t
+        )
+        p.at[daycount, fields.FIELD_EVAL_ACCRUED_VALUE] = (
+            p.at[daycount, fields.FIELD_EVAL_ACCRUED_VALUE_LCL_CCY] * fx_t
+        )
+        p.at[daycount, fields.FIELD_EVAL_COUPON_CASH_LCL_CCY] = qty_bod * coupon_t
+        p.at[daycount, fields.FIELD_EVAL_COUPON_CASH] = qty_bod * coupon_t * fx_t
+        p.at[daycount, fields.FIELD_EVAL_PAYDOWN_CASH_LCL_CCY] = qty_bod * paydown_t
+        p.at[daycount, fields.FIELD_EVAL_PAYDOWN_CASH] = qty_bod * paydown_t * fx_t
 
         p.at[daycount, fields.FIELD_EVAL_MKTVALUE] = (
             p.at[daycount, fields.FIELD_EVAL_MKTVALUE_LCL_CCY]
@@ -338,13 +480,6 @@ def performance_daily_single_position(
             p.loc[daycount, fields.FIELD_EVAL_MKTVALUE_EOD]
             - p.loc[daycount, fields.FIELD_EVAL_MKTVALUE_BOD]
         )
-        p.at[daycount, fields.FIELD_EVAL_INCOME_PNL] = (
-            float(p.at[daycount - 1, fields.FIELD_EVAL_QUANTITY])
-            * split_adj_factor_eod
-            * p.at[daycount, fields.FIELD_DIVIDENDS]
-            * p.at[daycount, fields.FIELD_FX_RATES]
-        )
-
         set_mark2market(p, daycount)
         compute_transaction_pnl(p, daycount, transactions)
         compute_return(p, daycount)

@@ -17,6 +17,50 @@ FIELD_STOCK_SPLIT = "Stock Splits"
 FIELD_DIVIDENDS = "Dividends"
 FIELD_FX_RATES = "FX Rates"
 
+################################   Fixed income input fields
+#
+# Every one of these is optional. An instrument that carries only a price
+# behaves exactly as it does today, because the defaults - factor 1, accrued,
+# coupon and paydown 0 - collapse the fixed income terms to nothing.
+#
+# All four are quoted per unit of the ORIGINAL notional, so cash is always
+# `field x quantity`: the amortisation is already inside the number and the
+# factor must not be applied to them a second time. Prices are clean, so the
+# engine adds accrued back when it values the position.
+#
+# Prices are in units rather than market points: a bond quoted at 101% is
+# stored as 1.01, with the notional in `quantity`. The engine never inspects
+# the security type to decide how to read a price, so this is a convention
+# the price file has to honour rather than something that can be inferred.
+FIELD_ACCRUED_INTEREST = "accrued_interest"
+FIELD_COUPON = "coupon"
+FIELD_MTGE_FACTOR = "mtge_factor"
+FIELD_MTGE_PAYDOWN = "mtge_paydown"
+
+# Scalar per instrument, carried as a repeated column the way isin and ccy are.
+FIELD_MATURITY_DATE = "maturity_date"
+FIELD_CALL_DATE = "call_date"
+
+FIXED_INCOME_INPUT_FIELDS = [
+    FIELD_ACCRUED_INTEREST,
+    FIELD_COUPON,
+    FIELD_MTGE_FACTOR,
+    FIELD_MTGE_PAYDOWN,
+]
+
+FIXED_INCOME_TERM_FIELDS = [
+    FIELD_MATURITY_DATE,
+    FIELD_CALL_DATE,
+]
+
+#: What each field defaults to when the column is absent or null.
+FIXED_INCOME_DEFAULTS = {
+    FIELD_ACCRUED_INTEREST: 0.0,
+    FIELD_COUPON: 0.0,
+    FIELD_MTGE_FACTOR: 1.0,
+    FIELD_MTGE_PAYDOWN: 0.0,
+}
+
 ################################   Transactions columns name
 TRANSACTION_FIELD_BUY_SELL = "buy_sell"
 TRANSACTION_FIELD_QUANTITIY = "quantity"
@@ -64,6 +108,62 @@ FIELD_EVAL_TRANSACTION_PNL_LCL_CCY = "transaction_pnl_lcl_ccy"
 FIELD_EVAL_TRANSACTION_RETURN = "transaction_return"
 FIELD_EVAL_TRANSACTION_RETURN_LCL_CCY = "transaction_return_lcl_ccy"
 
+################################   Fixed income evaluated fields
+#
+# The holdings return splits three ways - income, paydown and price - and the
+# three are additive and 0-based, like the attribution effects, so that
+#
+#     income + paydown + price == return_hlds - 1
+#
+# exactly, for every instrument on every day. Income is the daily accrual plus
+# any coupon; paydown is the pull to par on the slice of principal redeemed by
+# a factor move; price is the move in the clean price of what is still
+# outstanding.
+FIELD_EVAL_ACCRUED_VALUE = "accrued_value"
+FIELD_EVAL_ACCRUED_VALUE_LCL_CCY = "accrued_value_lcl_ccy"
+FIELD_EVAL_COUPON_CASH = "coupon_cash"
+FIELD_EVAL_COUPON_CASH_LCL_CCY = "coupon_cash_lcl_ccy"
+FIELD_EVAL_PAYDOWN_CASH = "paydown_cash"
+FIELD_EVAL_PAYDOWN_CASH_LCL_CCY = "paydown_cash_lcl_ccy"
+
+FIELD_EVAL_PAYDOWN_PNL = "paydown_pnl"
+FIELD_EVAL_PAYDOWN_PNL_LCL_CCY = "paydown_pnl_lcl_ccy"
+FIELD_EVAL_PRICE_PNL = "price_pnl"
+FIELD_EVAL_PRICE_PNL_LCL_CCY = "price_pnl_lcl_ccy"
+
+FIELD_EVAL_INCOME_RETURN = "income_return"
+FIELD_EVAL_INCOME_RETURN_LCL_CCY = "income_return_lcl_ccy"
+FIELD_EVAL_PAYDOWN_RETURN = "paydown_return"
+FIELD_EVAL_PAYDOWN_RETURN_LCL_CCY = "paydown_return_lcl_ccy"
+FIELD_EVAL_PRICE_RETURN = "price_return"
+FIELD_EVAL_PRICE_RETURN_LCL_CCY = "price_return_lcl_ccy"
+
+#: The three-way split of the holdings return, in order.
+RETURN_COMPONENT_FIELDS = [
+    FIELD_EVAL_INCOME_RETURN,
+    FIELD_EVAL_PAYDOWN_RETURN,
+    FIELD_EVAL_PRICE_RETURN,
+]
+
+RETURN_COMPONENT_FIELDS_LCL_CCY = [
+    FIELD_EVAL_INCOME_RETURN_LCL_CCY,
+    FIELD_EVAL_PAYDOWN_RETURN_LCL_CCY,
+    FIELD_EVAL_PRICE_RETURN_LCL_CCY,
+]
+
+FIXED_INCOME_EVAL_FIELDS = [
+    FIELD_EVAL_ACCRUED_VALUE,
+    FIELD_EVAL_ACCRUED_VALUE_LCL_CCY,
+    FIELD_EVAL_COUPON_CASH,
+    FIELD_EVAL_COUPON_CASH_LCL_CCY,
+    FIELD_EVAL_PAYDOWN_CASH,
+    FIELD_EVAL_PAYDOWN_CASH_LCL_CCY,
+    FIELD_EVAL_PAYDOWN_PNL,
+    FIELD_EVAL_PAYDOWN_PNL_LCL_CCY,
+    FIELD_EVAL_PRICE_PNL,
+    FIELD_EVAL_PRICE_PNL_LCL_CCY,
+]
+
 FIELD_EVAL_1D_RETURN_LCL_CCY = "1d_ret_lcl"
 FIELD_EVAL_1W_RETURN_LCL_CCY = "1w_ret_lcl"
 FIELD_EVAL_1M_RETURN_LCL_CCY = "1M_ret_lcl"
@@ -95,11 +195,25 @@ BASIC_POSITON_DESCR_FIELDS = [
     FIELD_CLOSE,
 ]
 
+#: The market data the daily engine is built on.
+#:
+#: Optional does not mean secondary. A dividend, a split, an accrual and a
+#: paydown are all things an instrument either has or does not, and the model
+#: is defined in terms of all of them - an equity simply has no coupon in the
+#: same way a bond has no stock split. They are carried whenever the input
+#: provides them and defaulted away when it does not, so none of them has to
+#: be asked for by name.
 BASIC_MARKET_DATA_INPUT_FIELDS = [
     FIELD_CLOSE,
     FIELD_STOCK_SPLIT,
     FIELD_DIVIDENDS,
     FIELD_FX_RATES,
+    FIELD_ACCRUED_INTEREST,
+    FIELD_COUPON,
+    FIELD_MTGE_FACTOR,
+    FIELD_MTGE_PAYDOWN,
+    FIELD_MATURITY_DATE,
+    FIELD_CALL_DATE,
 ]
 
 BASIC_POSITION_FIELDS = [
@@ -124,6 +238,17 @@ BASIC_HOLDINGS_FIELDS = [
     FIELD_EVAL_CCY_RETURN,
     FIELD_EVAL_CTR_TO_RETURN,
     FIELD_EVAL_CTR_TO_RETURN_LCL_CCY,
+    # The three-way split of the holdings return, plus the cash behind it.
+    FIELD_EVAL_INCOME_RETURN,
+    FIELD_EVAL_PAYDOWN_RETURN,
+    FIELD_EVAL_PRICE_RETURN,
+    FIELD_EVAL_PAYDOWN_PNL,
+    FIELD_EVAL_PRICE_PNL,
+    FIELD_EVAL_INCOME_PNL,
+    FIELD_EVAL_ACCRUED_VALUE,
+    FIELD_EVAL_COUPON_CASH,
+    FIELD_EVAL_PAYDOWN_CASH,
+    FIELD_MTGE_FACTOR,
 ]
 
 
@@ -149,6 +274,25 @@ BASIC_PERFORMANCE_DAILY_FIELDS = [
     FIELD_EVAL_TRANSACTION_PNL_LCL_CCY,
     FIELD_EVAL_INCOME_PNL,
     FIELD_EVAL_TRANSACTION_PNL,
+    # Fixed income. Present on every instrument - an equity simply carries
+    # factor 1 and zeroes - so the daily frame keeps one shape.
+    FIELD_ACCRUED_INTEREST,
+    FIELD_COUPON,
+    FIELD_MTGE_FACTOR,
+    FIELD_MTGE_PAYDOWN,
+    FIELD_EVAL_ACCRUED_VALUE,
+    FIELD_EVAL_COUPON_CASH,
+    FIELD_EVAL_PAYDOWN_CASH,
+    FIELD_EVAL_PAYDOWN_PNL,
+    FIELD_EVAL_PAYDOWN_PNL_LCL_CCY,
+    FIELD_EVAL_PRICE_PNL,
+    FIELD_EVAL_PRICE_PNL_LCL_CCY,
+    FIELD_EVAL_INCOME_RETURN,
+    FIELD_EVAL_INCOME_RETURN_LCL_CCY,
+    FIELD_EVAL_PAYDOWN_RETURN,
+    FIELD_EVAL_PAYDOWN_RETURN_LCL_CCY,
+    FIELD_EVAL_PRICE_RETURN,
+    FIELD_EVAL_PRICE_RETURN_LCL_CCY,
 ]
 
 PERFORMANCE_FIELDS = [
@@ -556,6 +700,17 @@ FIELD_EVAL_ACC_T_LEVERAGE = "acc_leverage"
 FIELD_EVAL_ACC_T_TRANSACTION_RETURN_LCL_CCY = "acc_transaction_return_lcl_ccy"
 FIELD_EVAL_ACC_T_TRANSACTION_RETURN = "acc_transaction_return"
 
+#: Cumulative income, paydown and price PnL.
+#:
+#: Only the cash components are accumulated. The matching *returns* are
+#: 0-based and additive, and the accumulator would Carino-link anything whose
+#: name contains "return" - which expects 1-based series, so it would quietly
+#: produce nonsense. Cumulative PnL answers the same question ("what did the
+#: book earn in carry this month") in currency, and it is simply a sum.
+FIELD_EVAL_ACC_T_INCOME_PNL = "acc_income_pnl"
+FIELD_EVAL_ACC_T_PAYDOWN_PNL = "acc_paydown_pnl"
+FIELD_EVAL_ACC_T_PRICE_PNL = "acc_price_pnl"
+
 ACC_OVER_TIME_FIELDS = [
     FIELD_EVAL_ACC_T_PNL,
     FIELD_EVAL_ACC_T_PNL_LCL_CCY,
@@ -568,6 +723,9 @@ ACC_OVER_TIME_FIELDS = [
     FIELD_EVAL_ACC_T_RETURN_HLDS_LCL_CCY,
     FIELD_EVAL_ACC_T_TRANSACTION_RETURN_LCL_CCY,
     FIELD_EVAL_ACC_T_TRANSACTION_RETURN,
+    FIELD_EVAL_ACC_T_INCOME_PNL,
+    FIELD_EVAL_ACC_T_PAYDOWN_PNL,
+    FIELD_EVAL_ACC_T_PRICE_PNL,
 ]
 
 ACC_OVER_TIME_DAILY_FIELDS = [
@@ -582,6 +740,10 @@ ACC_OVER_TIME_DAILY_FIELDS = [
     FIELD_EVAL_RETURN_HLDS_LCL_CCY,
     FIELD_EVAL_TRANSACTION_RETURN_LCL_CCY,
     FIELD_EVAL_TRANSACTION_RETURN,
+    # Appended, and only ever appended: see ACC_OVER_TIME_FIELDS above.
+    FIELD_EVAL_INCOME_PNL,
+    FIELD_EVAL_PAYDOWN_PNL,
+    FIELD_EVAL_PRICE_PNL,
 ]
 
 accumulate_over_time_field_realtion_dict = dict(
@@ -651,3 +813,12 @@ RETURNS_1_BASE = [
     FIELD_EVAL_TRANSACTION_RETURN + TREE_BENCHMARK_SUFFIX,
     FIELD_EVAL_TRANSACTION_RETURN_LCL_CCY + TREE_BENCHMARK_SUFFIX,
 ]
+
+#: Returns that are already 0-based and so are scaled rather than rebased.
+#: Everything oport publishes is in percent; these just skip the -1.
+RETURNS_0_BASE = (
+    RETURN_COMPONENT_FIELDS
+    + RETURN_COMPONENT_FIELDS_LCL_CCY
+    + [f + TREE_BENCHMARK_SUFFIX for f in RETURN_COMPONENT_FIELDS]
+    + [f + TREE_BENCHMARK_SUFFIX for f in RETURN_COMPONENT_FIELDS_LCL_CCY]
+)
