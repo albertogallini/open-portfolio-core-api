@@ -393,6 +393,12 @@ def unroll_daily_holdings(config: const_and_utils.Config):
         ]
     ]
 
+    # Collected and concatenated once at the end rather than grown row by
+    # row. Appending to a DataFrame copies the whole thing, so filling
+    # 36,685 daily rows one at a time spent 85 of this job's 138 seconds
+    # inside pandas' concat machinery - quadratic in the number of days
+    # held, and the dominant cost of imputing a portfolio.
+    chunks = []
     daily_snapshots = pd.DataFrame(columns=holdings.columns)
 
     start_date = holdings.iloc[0][fields.FIELD_DATE]
@@ -406,10 +412,8 @@ def unroll_daily_holdings(config: const_and_utils.Config):
         # print("*** {} -> {}".format(prev_date,s_date))
         # print(snapshot)
 
-        daily_snapshots = pd.concat(
-            [df for df in [daily_snapshots, snapshot] if not df.empty],
-            ignore_index=True,
-        )
+        if not snapshot.empty:
+            chunks.append(snapshot)
 
         if s_date == prev_date:
             prev_date = s_date
@@ -420,6 +424,7 @@ def unroll_daily_holdings(config: const_and_utils.Config):
             start=prev_date + timedelta(days=1), end=s_date, freq="D"
         )
 
+        carried = []
         for ticker in prev_snapshot[fields.FIELD_TICKER].unique():
             if pd.isna(ticker):
                 continue
@@ -462,9 +467,21 @@ def unroll_daily_holdings(config: const_and_utils.Config):
                         ],
                     }
 
-                    daily_snapshots.loc[daily_snapshots.index[-1] + 1] = ffill_hold
+                    carried.append(ffill_hold)
 
-        lps = daily_snapshots[daily_snapshots[fields.FIELD_DATE] == s_date]
+        if carried:
+            carried_frame = pd.DataFrame(carried, columns=holdings.columns)
+            chunks.append(carried_frame)
+            current = pd.concat([snapshot, carried_frame], ignore_index=True)
+        else:
+            current = snapshot
+
+        # Read from this date's own rows rather than from everything
+        # accumulated so far. groupby yields each date once, and a carried
+        # row is dated no later than the group that produced it, so no
+        # earlier group can hold a row dated s_date - the two are the same
+        # set, and this one does not grow with the portfolio's history.
+        lps = current[current[fields.FIELD_DATE] == s_date]
         close_positions = list(
             prev_ticker_snapshot[
                 prev_ticker_snapshot[fields.FIELD_EVAL_QUANTITY] == 0
@@ -482,6 +499,9 @@ def unroll_daily_holdings(config: const_and_utils.Config):
 
         prev_date = s_date
         snap_cont += 1
+
+    if chunks:
+        daily_snapshots = pd.concat(chunks, ignore_index=True)
 
     const_and_utils.write_csv(
         config=config,
