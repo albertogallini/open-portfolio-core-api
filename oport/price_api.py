@@ -44,6 +44,9 @@ URL_ENV = "OPORT_PRICE_API_URL"
 TOKEN_ENV = "OPORT_PRICE_API_TOKEN"
 FIELD_ENV = "OPORT_PRICE_API_FIELD"
 
+#: Set to "false" for an endpoint that already quotes in units.
+PERCENT_ENV = "OPORT_PRICE_API_PERCENT_OF_PAR"
+
 TIMEOUT_SECONDS = 30
 
 #: Response keys that have held the rows in practice. Tried in order when
@@ -58,12 +61,42 @@ PRICE_KEYS = ("clean_price", "close", "Close", "price", "last", "mid")
 #: Everything else is taken when present and ignored when absent, exactly as
 #: a custom price CSV is - which of these exist is a property of the
 #: instrument, not something a caller should have to request.
+#: Bonds quote as a percent of par by market convention - 99.90 means 99.90%
+#: of nominal - while this engine multiplies quantity by price directly. A
+#: 40,000 nominal holding at 99.90 is worth 39,960, and leaving the quote in
+#: percent values it at 3,996,000: every fixed income position a hundred
+#: times too large, and the error looks like a plausible number rather than
+#: an obvious fault.
+#:
+#: Only the price is converted. Accrued interest, coupon, factor and paydown
+#: already arrive per unit of notional - the fixed income service returns
+#: 0.00534 for 0.534% accrued - so dividing those too would be wrong in the
+#: other direction.
+PERCENT_OF_PAR_DIVISOR = 100.0
+
+#: An endpoint may say which convention it used, per row. Honoured over the
+#: configured default when present, because the source knows and we are
+#: guessing.
+PERCENT_FLAG_KEY = "quoted_in_percent"
+
 OPTIONAL_KEYS = {
     "accrued_interest": fields.FIELD_ACCRUED_INTEREST,
     "coupon": fields.FIELD_COUPON,
     "mtge_factor": fields.FIELD_MTGE_FACTOR,
     "mtge_paydown": fields.FIELD_MTGE_PAYDOWN,
 }
+
+
+def quotes_percent_of_par() -> bool:
+    """Whether the endpoint quotes bonds as a percent of par.
+
+    Defaults to true because that is the market convention and the usual
+    mistake is to forget the conversion, not to apply it twice.
+    """
+    setting = os.environ.get(PERCENT_ENV, "").strip().lower()
+    if setting in ("0", "false", "no", "off"):
+        return False
+    return True
 
 
 def configured() -> bool:
@@ -159,13 +192,20 @@ def _as_frame(rows: List[dict]) -> Optional[pd.DataFrame]:
     if date_key is None or price_key is None:
         return None
 
+    prices = pd.to_numeric([r.get(price_key) for r in rows], errors="coerce")
+
+    # Per-row flag first, then the configured default.
+    flags = [r.get(PERCENT_FLAG_KEY) for r in rows]
+    stated = [f for f in flags if isinstance(f, bool)]
+    in_percent = all(stated) if stated else quotes_percent_of_par()
+    if in_percent:
+        prices = prices / PERCENT_OF_PAR_DIVISOR
+
     built = {
         "Date": pd.to_datetime(
             [r.get(date_key) for r in rows], errors="coerce", utc=False
         ),
-        fields.FIELD_CLOSE: pd.to_numeric(
-            [r.get(price_key) for r in rows], errors="coerce"
-        ),
+        fields.FIELD_CLOSE: prices,
     }
     for source_key, column in OPTIONAL_KEYS.items():
         if source_key in sample:

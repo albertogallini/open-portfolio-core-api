@@ -18,7 +18,8 @@ from oport import fields, price_api
 @pytest.fixture(autouse=True)
 def _clean_env():
     saved = {k: os.environ.get(k) for k in
-             (price_api.URL_ENV, price_api.TOKEN_ENV, price_api.FIELD_ENV)}
+             (price_api.URL_ENV, price_api.TOKEN_ENV, price_api.FIELD_ENV,
+              price_api.PERCENT_ENV)}
     for key in saved:
         os.environ.pop(key, None)
     yield
@@ -86,7 +87,7 @@ def test_curve_service_shape_is_understood():
     with _answer(payload):
         frame = price_api.fetch_prices("IT0005729733")
     assert list(frame["Date"].dt.strftime("%Y-%m-%d")) == ["2026-12-28", "2026-12-29"]
-    assert frame[fields.FIELD_CLOSE].tolist() == [99.379, 99.358]
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([0.99379, 0.99358])
     # Bond fields ride along exactly as they do from a custom price file.
     assert fields.FIELD_ACCRUED_INTEREST in frame.columns
     assert fields.FIELD_COUPON in frame.columns
@@ -97,7 +98,7 @@ def test_a_bare_list_payload_works_too():
     os.environ[price_api.URL_ENV] = "http://x/{isin}"
     with _answer([{"date": "2026-01-02", "close": 101.5}]):
         frame = price_api.fetch_prices("X")
-    assert frame[fields.FIELD_CLOSE].tolist() == [101.5]
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([1.015])
 
 
 def test_rows_without_a_price_are_not_observations():
@@ -114,7 +115,7 @@ def test_rows_without_a_price_are_not_observations():
     with _answer(payload):
         frame = price_api.fetch_prices("X")
     assert len(frame) == 2
-    assert frame[fields.FIELD_CLOSE].tolist() == [100.0, 100.4]
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([1.0, 1.004])
 
 
 def test_an_unrecognised_shape_is_declined_rather_than_guessed():
@@ -145,6 +146,54 @@ def test_a_token_is_sent_when_one_is_configured():
     assert seen.get("Authorization") == "Bearer secret-token"
 
 
+def test_a_percent_of_par_quote_becomes_units():
+    """A bond quotes at 99.90 meaning 99.90% of nominal, and this engine
+    multiplies quantity by price. Left in percent, a 40,000 nominal holding
+    is valued at 3,996,000 instead of 39,960 - a hundred times too large, and
+    it looks like a plausible number rather than an obvious fault."""
+    os.environ[price_api.URL_ENV] = "http://x/{isin}"
+    with _answer({"observations": [{"obs_date": "2026-12-29", "clean_price": 99.90}]}):
+        frame = price_api.fetch_prices("X")
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([0.999])
+    assert 40000 * frame[fields.FIELD_CLOSE].iloc[0] == pytest.approx(39960.0)
+
+
+def test_per_unit_fields_are_not_divided():
+    """Accrued interest, coupon, factor and paydown already arrive per unit
+    of notional - the fixed income service returns 0.00534 for 0.534% accrued
+    - so dividing those as well would be wrong in the other direction."""
+    os.environ[price_api.URL_ENV] = "http://x/{isin}"
+    payload = {"observations": [{
+        "obs_date": "2026-12-29", "clean_price": 99.90,
+        "accrued_interest": 0.00534, "coupon": 0.015, "mtge_factor": 1.0,
+    }]}
+    with _answer(payload):
+        frame = price_api.fetch_prices("X")
+    assert frame[fields.FIELD_ACCRUED_INTEREST].iloc[0] == pytest.approx(0.00534)
+    assert frame[fields.FIELD_COUPON].iloc[0] == pytest.approx(0.015)
+    assert frame[fields.FIELD_MTGE_FACTOR].iloc[0] == pytest.approx(1.0)
+
+
+def test_an_endpoint_quoting_units_is_left_alone():
+    os.environ[price_api.URL_ENV] = "http://x/{isin}"
+    os.environ[price_api.PERCENT_ENV] = "false"
+    with _answer({"observations": [{"obs_date": "2026-12-29", "clean_price": 0.999}]}):
+        frame = price_api.fetch_prices("X")
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([0.999])
+
+
+def test_a_row_saying_it_is_not_in_percent_overrides_the_default():
+    """The source knows its own convention; the configured default is a
+    guess, so an explicit flag wins."""
+    os.environ[price_api.URL_ENV] = "http://x/{isin}"
+    payload = {"observations": [
+        {"obs_date": "2026-12-29", "clean_price": 0.999, "quoted_in_percent": False}
+    ]}
+    with _answer(payload):
+        frame = price_api.fetch_prices("X")
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([0.999])
+
+
 def test_dates_outside_the_window_are_filtered():
     os.environ[price_api.URL_ENV] = "http://x/{isin}"
     payload = {"observations": [
@@ -153,4 +202,4 @@ def test_dates_outside_the_window_are_filtered():
     ]}
     with _answer(payload):
         frame = price_api.fetch_prices("X", start_date=dt.date(2026, 1, 1))
-    assert frame[fields.FIELD_CLOSE].tolist() == [100.0]
+    assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([1.0])
