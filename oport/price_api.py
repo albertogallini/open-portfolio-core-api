@@ -1,0 +1,180 @@
+"""A configurable REST price source, keyed by ISIN.
+
+Yahoo covers equities and nothing else here. A BTP resolves through OpenFIGI
+to "BTPS 3 10/30/28 2Y" - a Bloomberg description, not a Yahoo symbol - so
+`yf.Ticker` returns an empty frame for it, and every bond in a portfolio
+would price at nothing. The gap is not Yahoo's fault: there is no free
+symbol-keyed source for individual bonds, which is why fixed income data
+arrives from somewhere else entirely.
+
+So this reads from an endpoint named in configuration rather than from a
+particular vendor. Anything that can answer "prices for this ISIN between
+these dates" will do; the fixed income service in this stack is one such
+endpoint and gets no special treatment here.
+
+**Optional and non-blocking by design.** With no endpoint configured the
+source is skipped silently, because most portfolios have no bonds and must
+not acquire a hard dependency on a service they never needed. A configured
+endpoint that fails is a warning, not an error: a bond that cannot be priced
+is dropped from the portfolio rather than taking the run down with it.
+
+Configuration, by environment:
+
+    OPORT_PRICE_API_URL    e.g. http://127.0.0.1:8020/instrument/{isin}/daily
+    OPORT_PRICE_API_TOKEN  optional bearer token
+    OPORT_PRICE_API_FIELD  optional JSON key holding the rows (default: auto)
+
+`{isin}` in the URL is substituted; without it the ISIN is sent as a query
+parameter instead, so both endpoint shapes work without a code change.
+"""
+
+import datetime as dt
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import List, Optional
+
+import pandas as pd
+
+from . import fields
+
+URL_ENV = "OPORT_PRICE_API_URL"
+TOKEN_ENV = "OPORT_PRICE_API_TOKEN"
+FIELD_ENV = "OPORT_PRICE_API_FIELD"
+
+TIMEOUT_SECONDS = 30
+
+#: Response keys that have held the rows in practice. Tried in order when
+#: OPORT_PRICE_API_FIELD does not name one.
+ROW_KEYS = ("observations", "rows", "data", "prices", "daily", "series")
+
+#: How an endpoint might spell a date and a clean price. Mapped onto the
+#: engine's own column names, so the caller never sees the difference.
+DATE_KEYS = ("obs_date", "date", "Date", "day")
+PRICE_KEYS = ("clean_price", "close", "Close", "price", "last", "mid")
+
+#: Everything else is taken when present and ignored when absent, exactly as
+#: a custom price CSV is - which of these exist is a property of the
+#: instrument, not something a caller should have to request.
+OPTIONAL_KEYS = {
+    "accrued_interest": fields.FIELD_ACCRUED_INTEREST,
+    "coupon": fields.FIELD_COUPON,
+    "mtge_factor": fields.FIELD_MTGE_FACTOR,
+    "mtge_paydown": fields.FIELD_MTGE_PAYDOWN,
+}
+
+
+def configured() -> bool:
+    """Whether an endpoint has been named. Absence is not an error."""
+    return bool(os.environ.get(URL_ENV, "").strip())
+
+
+def endpoint() -> str:
+    return os.environ.get(URL_ENV, "").strip()
+
+
+def fetch_prices(
+    isin: str, start_date: dt.date = None, end_date: dt.date = None
+) -> Optional[pd.DataFrame]:
+    """Daily prices for one ISIN, or None when there is nothing to return.
+
+    None covers every "no data" case - unconfigured, unreachable, unknown
+    ISIN - because the caller's next step is the same for all of them: try
+    the next source.
+    """
+    if not configured() or not isin or pd.isna(isin):
+        return None
+
+    url = _url_for(str(isin).strip(), start_date, end_date)
+    headers = {"Accept": "application/json"}
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            payload = json.load(response)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        # Deliberately quiet: a price source being down must not stop a
+        # portfolio from being built out of the sources that are up.
+        return None
+
+    rows = _rows_in(payload)
+    if not rows:
+        return None
+
+    frame = _as_frame(rows)
+    if frame is None or frame.empty:
+        return None
+    if start_date is not None:
+        frame = frame[frame["Date"] >= pd.Timestamp(start_date)]
+    if end_date is not None:
+        frame = frame[frame["Date"] <= pd.Timestamp(end_date)]
+    return frame.reset_index(drop=True) if not frame.empty else None
+
+
+def _url_for(isin: str, start_date, end_date) -> str:
+    """Substitute the ISIN into the URL, or append it as a parameter."""
+    template = endpoint()
+    params = {}
+    if start_date is not None:
+        params["start_date"] = pd.Timestamp(start_date).strftime("%Y-%m-%d")
+    if end_date is not None:
+        params["end_date"] = pd.Timestamp(end_date).strftime("%Y-%m-%d")
+
+    if "{isin}" in template:
+        url = template.replace("{isin}", urllib.parse.quote(isin))
+    else:
+        params["isin"] = isin
+        url = template
+
+    if not params:
+        return url
+    joiner = "&" if "?" in url else "?"
+    return url + joiner + urllib.parse.urlencode(params)
+
+
+def _rows_in(payload) -> List[dict]:
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if not isinstance(payload, dict):
+        return []
+
+    named = os.environ.get(FIELD_ENV, "").strip()
+    for key in ([named] if named else []) + list(ROW_KEYS):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [r for r in value if isinstance(r, dict)]
+    return []
+
+
+def _as_frame(rows: List[dict]) -> Optional[pd.DataFrame]:
+    """Map whatever the endpoint called things onto the engine's names."""
+    sample = rows[0]
+    date_key = next((k for k in DATE_KEYS if k in sample), None)
+    price_key = next((k for k in PRICE_KEYS if k in sample), None)
+    if date_key is None or price_key is None:
+        return None
+
+    built = {
+        "Date": pd.to_datetime(
+            [r.get(date_key) for r in rows], errors="coerce", utc=False
+        ),
+        fields.FIELD_CLOSE: pd.to_numeric(
+            [r.get(price_key) for r in rows], errors="coerce"
+        ),
+    }
+    for source_key, column in OPTIONAL_KEYS.items():
+        if source_key in sample:
+            built[column] = pd.to_numeric(
+                [r.get(source_key) for r in rows], errors="coerce"
+            )
+
+    frame = pd.DataFrame(built).dropna(subset=["Date", fields.FIELD_CLOSE])
+    # A date with no price is not an observation, and a zero price is an
+    # absent quote rather than a bond worth nothing.
+    frame = frame[frame[fields.FIELD_CLOSE] > 0]
+    return frame.sort_values("Date")
