@@ -398,7 +398,17 @@ def aggregate_metrics_on_single_period_snapshot(
         ).sum(skipna=True)
         if bucket and not np.isnan(denom_bucket_hlds):
             if denom_bucket_hlds == 0:
-                return float("nan")
+                # Nothing was held at the open, so there is no position
+                # basis to weight by: the portfolio's first day, or a bucket
+                # whose holdings all opened today. The total return meets
+                # this by counting such a basis as flat rather than as
+                # nothing, and these follow it, which is the honest reading -
+                # a position bought today earned no holdings return, because
+                # it was not held to earn one, and the day's profit is the
+                # transaction return's to report. Returning nothing instead
+                # made the whole portfolio's income and price return
+                # unanswerable on its first day.
+                return 0.0
             return weighted / denom_bucket_hlds
         return weighted
 
@@ -427,7 +437,11 @@ def aggregate_metrics_on_single_period_snapshot(
         if denom != 0:
             if bucket and not np.isnan(denom_bucket_hlds):
                 if denom_bucket_hlds == 0:
-                    return float("nan")
+                    # Flat, as the total return reads it, and not nothing;
+                    # see the return components above. One based here, so
+                    # flat is 1.0 against their 0.0, and the identity
+                    # income + paydown + price == return_hlds - 1 survives.
+                    return 1.0
                 else:
                     return (
                         (snapshot[m] - 1)
