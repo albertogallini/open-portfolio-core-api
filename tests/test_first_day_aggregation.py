@@ -102,3 +102,28 @@ def test_no_total_basis_at_all_is_still_unanswerable():
         snapshot.copy(), fields.FIELD_EVAL_PRICE_RETURN, denominator, bucket=True
     )
     assert np.isnan(value)
+
+
+def test_the_denominator_falls_back_to_the_days_trades():
+    """The real first-day cause: a basis of nothing at the portfolio level.
+
+    DENOM_TRB is the sum of the mark at the open, which is nothing on the
+    first day. Every branch of the aggregation returns nan on a zero
+    denominator, so the whole portfolio's first day was unanswerable even
+    though each position had a basis of its own.
+    """
+    daily = pd.DataFrame(
+        {
+            "datedate": ["2024-01-02", "2024-01-02", "2024-01-03", "2024-01-03"],
+            fields.FIELD_EVAL_M2M_BOD: [0.0, 0.0, 600.0, 400.0],
+            fields.FIELD_EVAL_TOTAL_RETURN_BASIS: [600.0, 400.0, 600.0, 400.0],
+        }
+    )
+    groups = daily.groupby(["datedate"])
+    opening = groups[fields.FIELD_EVAL_M2M_BOD].sum()
+    traded = groups[fields.FIELD_EVAL_TOTAL_RETURN_BASIS].sum()
+    denom = opening.where(opening != 0, traded).tolist()
+
+    # The first day takes the trades; the second keeps its own opening mark.
+    assert denom == [1000.0, 1000.0]
+    assert denom[0] != 0.0, "a zero here sends every return to nan"

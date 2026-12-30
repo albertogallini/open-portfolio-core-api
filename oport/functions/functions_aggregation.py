@@ -111,8 +111,20 @@ def aggregate(
     last_date = max(portfolio_daily_fields[DATE_D])
     daily_sanpshots = portfolio_daily_fields.groupby([DATE_D])
     portfolio_series[fields.FIELD_DATE] = daily_sanpshots.first().index.tolist()
+    # The basis every weight is taken over. It is the mark at the open, which
+    # is nothing on the portfolio's first day because nothing was held then -
+    # and a denominator of nothing made every return on that day, the total
+    # return included, unanswerable.
+    #
+    # Each position already meets this: where its own basis is nothing and it
+    # traded, compute_transaction_pnl falls back to what those trades cost.
+    # The denominator did not, so the parts had a basis and the whole had
+    # none. Where the open comes to nothing, the day's trades are the basis
+    # here too. Days that do open with a mark are untouched.
+    opening_mark = daily_sanpshots[fields.FIELD_EVAL_M2M_BOD].sum()
+    traded_basis = daily_sanpshots[fields.FIELD_EVAL_TOTAL_RETURN_BASIS].sum()
     portfolio_series[DENOM_TOTAL_RETURN_BASIS] = (
-        daily_sanpshots[fields.FIELD_EVAL_M2M_BOD].sum().tolist()
+        opening_mark.where(opening_mark != 0, traded_basis).tolist()
     )
     portfolio_series[DENOM_MARKET_VALUE_WEIGHTS_HLDS] = (
         daily_sanpshots[fields.FIELD_EVAL_MKTVALUE].sum().tolist()
