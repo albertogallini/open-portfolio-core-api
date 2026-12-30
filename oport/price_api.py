@@ -86,6 +86,19 @@ OPTIONAL_KEYS = {
     "mtge_paydown": fields.FIELD_MTGE_PAYDOWN,
 }
 
+#: How a gap in each of those is closed, which turns on what the number is.
+#:
+#: Accrued interest and the factor are states: they describe the bond as it
+#: stands, so an absent one is carried from the last day that stated it. An
+#: unstated accrual must never be read as nought - that is a coupon date, and
+#: on any other day it would book away a period's interest and earn it back.
+#:
+#: A coupon and a paydown are events: they are cash paid on their own date,
+#: so an absent one is nothing. Carrying a coupon forward would pay it again
+#: every day until the next one.
+CARRIED_FORWARD = (fields.FIELD_ACCRUED_INTEREST, fields.FIELD_MTGE_FACTOR)
+PAID_ONCE = (fields.FIELD_COUPON, fields.FIELD_MTGE_PAYDOWN)
+
 
 def quotes_percent_of_par() -> bool:
     """Whether the endpoint quotes bonds as a percent of par.
@@ -213,8 +226,31 @@ def _as_frame(rows: List[dict]) -> Optional[pd.DataFrame]:
                 [r.get(source_key) for r in rows], errors="coerce"
             )
 
-    frame = pd.DataFrame(built).dropna(subset=["Date", fields.FIELD_CLOSE])
-    # A date with no price is not an observation, and a zero price is an
-    # absent quote rather than a bond worth nothing.
-    frame = frame[frame[fields.FIELD_CLOSE] > 0]
-    return frame.sort_values("Date")
+    frame = pd.DataFrame(built).dropna(subset=["Date"])
+    # A zero price is an absent quote rather than a bond worth nothing.
+    frame = frame[frame[fields.FIELD_CLOSE].isna() | (frame[fields.FIELD_CLOSE] > 0)]
+
+    # A bond does not trade at the weekend but it still accrues, so a day can
+    # carry interest and no quote. Dropping those days for want of a price
+    # told the engine the accrued had gone to nought and come back three days
+    # later, which it reads as a coupon: a ZAR bond paid a phantom 6% of
+    # notional every Saturday and booked a whole quarter's interest as one
+    # Monday's income. The price is forward filled downstream; the accrual is
+    # what the day is for. Days with neither a price nor any accrual carry
+    # nothing and are still dropped.
+    # Once a series states any of them it is a bond, and every dated day in
+    # it is a day the bond was held: the ones without a quote are kept so the
+    # accrual can be carried across them. A series that states none is priced
+    # or it is nothing, so a day without a quote is dropped as before.
+    attrs = [c for c in OPTIONAL_KEYS.values() if c in frame.columns]
+    if not attrs:
+        frame = frame.dropna(subset=[fields.FIELD_CLOSE])
+
+    frame = frame.sort_values("Date")
+    for column in CARRIED_FORWARD:
+        if column in frame.columns:
+            frame[column] = frame[column].ffill()
+    for column in PAID_ONCE:
+        if column in frame.columns:
+            frame[column] = frame[column].fillna(0.0)
+    return frame

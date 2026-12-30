@@ -203,3 +203,57 @@ def test_dates_outside_the_window_are_filtered():
     with _answer(payload):
         frame = price_api.fetch_prices("X", start_date=dt.date(2026, 1, 1))
     assert frame[fields.FIELD_CLOSE].tolist() == pytest.approx([1.0])
+
+
+def test_a_weekend_keeps_its_accrual_instead_of_being_dropped():
+    """A bond accrues on a Saturday though no venue quotes it.
+
+    Dropping the day for want of a price made the accrued look like it had
+    gone to nought and come back on the Monday, which reads as a coupon.
+    """
+    rows = [
+        {"obs_date": "2026-11-27", "clean_price": 100.0, "accrued_interest": 0.060000},
+        {"obs_date": "2026-11-28", "clean_price": None, "accrued_interest": 0.060205},
+        {"obs_date": "2026-11-29", "clean_price": None, "accrued_interest": 0.060411},
+        {"obs_date": "2026-11-30", "clean_price": 99.98, "accrued_interest": 0.060616},
+    ]
+    frame = price_api._as_frame(rows)
+    assert len(frame) == 4
+    accrued = frame[fields.FIELD_ACCRUED_INTEREST].tolist()
+    assert accrued == [0.060000, 0.060205, 0.060411, 0.060616]
+    assert frame[fields.FIELD_ACCRUED_INTEREST].gt(0).all()
+
+
+def test_an_unstated_accrual_is_carried_not_zeroed():
+    """Absent is not nought: nought is a coupon date."""
+    rows = [
+        {"obs_date": "2026-11-27", "clean_price": 100.0, "accrued_interest": 0.06},
+        {"obs_date": "2026-11-28", "clean_price": None, "accrued_interest": None},
+        {"obs_date": "2026-11-30", "clean_price": 99.98, "accrued_interest": 0.0606},
+    ]
+    frame = price_api._as_frame(rows)
+    assert frame[fields.FIELD_ACCRUED_INTEREST].tolist() == [0.06, 0.06, 0.0606]
+
+
+def test_a_coupon_is_paid_once_and_not_carried():
+    """Carrying a coupon forward would pay it again every day."""
+    rows = [
+        {"obs_date": "2026-11-27", "clean_price": 100.0, "coupon": 0.0125},
+        {"obs_date": "2026-11-28", "clean_price": None, "coupon": None},
+        {"obs_date": "2026-11-30", "clean_price": 99.98, "coupon": None},
+    ]
+    frame = price_api._as_frame(rows)
+    assert frame[fields.FIELD_COUPON].tolist() == [0.0125, 0.0, 0.0]
+
+
+def test_a_day_with_neither_price_nor_accrual_is_still_dropped():
+    rows = [
+        {"obs_date": "2026-11-27", "clean_price": 100.0, "accrued_interest": 0.06},
+        {"obs_date": "2026-11-28", "clean_price": None, "accrued_interest": None},
+    ]
+    # The second day carries the accrual forward, so it is kept. A series
+    # that never states an accrual is priced or it is nothing.
+    bare = [{"obs_date": "2026-11-27", "clean_price": None}]
+    assert price_api._as_frame(bare).empty
+    assert len(price_api._as_frame(rows)) == 2
+    assert price_api._as_frame(rows)[fields.FIELD_ACCRUED_INTEREST].tolist() == [0.06, 0.06]

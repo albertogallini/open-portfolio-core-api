@@ -10,6 +10,13 @@ from oport import error_collector
 from oport.functions import functions_fixed_income
 
 
+#: The widest gap between two rows that can still be consecutive days of one
+#: holding - a long weekend against a public holiday, with room to spare.
+#: Beyond it the rows belong to different holding periods and the change in
+#: the cumulative split column between them is not a split.
+SPLIT_MAX_GAP_DAYS = 10
+
+
 def compute_transaction_pnl(
     p: pd.DataFrame,
     daycount: int,
@@ -348,10 +355,24 @@ def performance_daily_single_position(
 
         split_adj_factor_eod = 1
         if daycount < len(p) - 1 and has_split:
-            split_adj_factor_eod = (
-                p.at[daycount, fields.FIELD_STOCK_SPLIT]
-                / p.at[daycount + 1, fields.FIELD_STOCK_SPLIT]
+            # The split column is a cumulative adjustment, so a change in it
+            # between two rows means a split fell between them - but only if
+            # those rows are consecutive days of one holding. A position
+            # closed and opened again later sits in the frame as adjacent
+            # rows years apart, and their ratio is the whole adjustment
+            # between two eras rather than a split: NVDA, sold in May 2024
+            # and bought again in June 2026, read as ten for one on the day
+            # it was sold and returned 996% on a 26,000 EUR position.
+            span = (
+                p.at[daycount + 1, fields.FIELD_DATE]
+                - p.at[daycount, fields.FIELD_DATE]
             )
+            span = getattr(span, "days", SPLIT_MAX_GAP_DAYS + 1)
+            if span <= SPLIT_MAX_GAP_DAYS:
+                split_adj_factor_eod = (
+                    p.at[daycount, fields.FIELD_STOCK_SPLIT]
+                    / p.at[daycount + 1, fields.FIELD_STOCK_SPLIT]
+                )
 
         # Fixed income terms for the day. Factor and accrued are states, read
         # at both ends of the day; coupon and paydown are events, read today.
