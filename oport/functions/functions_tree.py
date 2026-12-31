@@ -305,6 +305,14 @@ def get_parent_id(position_id: str) -> str | None:
         if len(levels) < 2:
             raise ValueError(f"Invalid leaf position_id: {position_id}")
         bucket_path = "\\".join(levels[:-1])
+        if not bucket_path:
+            # An unbucketed leaf, which is every holding when attribution is
+            # asked for flat, with no classification to group by: its parent is
+            # the root, exactly as a top level bucket's is above. Without this
+            # the parent came back as the empty string, which names no node, so
+            # build_snapshot_maps raised KeyError('') on the first date and the
+            # whole attribution was swallowed and returned as None.
+            return fields.TREE_TOP_ROW_ID
         return f"{bucket_path}"
 
 
