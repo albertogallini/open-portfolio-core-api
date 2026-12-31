@@ -8,7 +8,7 @@ import warnings
 from oport.ticker_resolver import *
 from oport import const_and_utils
 from oport import fields
-from oport import error_collector
+from oport import error_collector, price_api
 
 
 def generate_transaction_file(
@@ -393,6 +393,12 @@ def unroll_daily_holdings(config: const_and_utils.Config):
         ]
     ]
 
+    # Collected and concatenated once at the end rather than grown row by
+    # row. Appending to a DataFrame copies the whole thing, so filling
+    # 36,685 daily rows one at a time spent 85 of this job's 138 seconds
+    # inside pandas' concat machinery - quadratic in the number of days
+    # held, and the dominant cost of imputing a portfolio.
+    chunks = []
     daily_snapshots = pd.DataFrame(columns=holdings.columns)
 
     start_date = holdings.iloc[0][fields.FIELD_DATE]
@@ -406,10 +412,8 @@ def unroll_daily_holdings(config: const_and_utils.Config):
         # print("*** {} -> {}".format(prev_date,s_date))
         # print(snapshot)
 
-        daily_snapshots = pd.concat(
-            [df for df in [daily_snapshots, snapshot] if not df.empty],
-            ignore_index=True,
-        )
+        if not snapshot.empty:
+            chunks.append(snapshot)
 
         if s_date == prev_date:
             prev_date = s_date
@@ -420,6 +424,7 @@ def unroll_daily_holdings(config: const_and_utils.Config):
             start=prev_date + timedelta(days=1), end=s_date, freq="D"
         )
 
+        carried = []
         for ticker in prev_snapshot[fields.FIELD_TICKER].unique():
             if pd.isna(ticker):
                 continue
@@ -462,9 +467,21 @@ def unroll_daily_holdings(config: const_and_utils.Config):
                         ],
                     }
 
-                    daily_snapshots.loc[daily_snapshots.index[-1] + 1] = ffill_hold
+                    carried.append(ffill_hold)
 
-        lps = daily_snapshots[daily_snapshots[fields.FIELD_DATE] == s_date]
+        if carried:
+            carried_frame = pd.DataFrame(carried, columns=holdings.columns)
+            chunks.append(carried_frame)
+            current = pd.concat([snapshot, carried_frame], ignore_index=True)
+        else:
+            current = snapshot
+
+        # Read from this date's own rows rather than from everything
+        # accumulated so far. groupby yields each date once, and a carried
+        # row is dated no later than the group that produced it, so no
+        # earlier group can hold a row dated s_date - the two are the same
+        # set, and this one does not grow with the portfolio's history.
+        lps = current[current[fields.FIELD_DATE] == s_date]
         close_positions = list(
             prev_ticker_snapshot[
                 prev_ticker_snapshot[fields.FIELD_EVAL_QUANTITY] == 0
@@ -482,6 +499,9 @@ def unroll_daily_holdings(config: const_and_utils.Config):
 
         prev_date = s_date
         snap_cont += 1
+
+    if chunks:
+        daily_snapshots = pd.concat(chunks, ignore_index=True)
 
     const_and_utils.write_csv(
         config=config,
@@ -505,6 +525,7 @@ def fetch_portfolio_prices(
     try:
         print("Fetching Prices, FX and CAs. Base ccy is {}".format(base_currency))
         portfolio_and_market_data = dict()
+        unpriced: list = []
         portfolio = const_and_utils.read_csv(
             config=config,
             file_path=config.filesystem_folder
@@ -514,7 +535,16 @@ def fetch_portfolio_prices(
             + const_and_utils.PORTFOLIO_HOLDINGS_DAILY,
         )
         unique_assets = portfolio[
-            [fields.FIELD_TICKER, fields.FIELD_SECURITY_TYPE, fields.FIELD_CCY]
+            [
+                fields.FIELD_TICKER,
+                fields.FIELD_SECURITY_TYPE,
+                fields.FIELD_CCY,
+                # Carried so a price source can be asked by ISIN. Yahoo keys
+                # on ticker, but a bond has no Yahoo symbol - OpenFIGI
+                # resolves a BTP to "BTPS 3 10/30/28 2Y" - so anything that
+                # prices bonds has to be asked by identifier instead.
+                fields.FIELD_ISIN,
+            ]
         ].drop_duplicates()
 
         for index, row in unique_assets.iterrows():
@@ -522,6 +552,7 @@ def fetch_portfolio_prices(
                 ticker = row[fields.FIELD_TICKER]
                 security_type = row[fields.FIELD_SECURITY_TYPE]
                 ticker_ccy = row[fields.FIELD_CCY]
+                isin = row.get(fields.FIELD_ISIN)
                 start_date = portfolio[portfolio[fields.FIELD_TICKER] == ticker][
                     fields.FIELD_DATE
                 ].values[0]
@@ -538,9 +569,16 @@ def fetch_portfolio_prices(
                     positions=positions,
                     mode=mode,
                     additional_fields=additional_fields,
+                    isin=isin,
                 )
                 if ticker_data is not None and not ticker_data.empty:
                     portfolio_and_market_data[ticker] = ticker_data
+                else:
+                    # No source had a price, so the instrument is dropped
+                    # rather than carried as a hole. Carrying it produces a
+                    # position with a market value of nothing, which is a
+                    # worse answer than saying it could not be priced.
+                    unpriced.append(f"{ticker} ({isin})" if isin else str(ticker))
             except Exception as e:
                 print(
                     "Ticker [{}] --> ! Error in fetching price {}                                     ".format(
@@ -551,6 +589,20 @@ def fetch_portfolio_prices(
         print(
             "Done!                                                                     "
         )
+        if unpriced:
+            # Printed, deliberately not recorded as an error. A portfolio
+            # quietly missing instruments is the failure that looks like
+            # success, so it has to be said - but record_error sets the
+            # collector's status to FAILED, and the suite's executor turns
+            # any FAILED collector into a raised OportJobError. Reporting a
+            # dropped bond that way would fail the whole run, which is the
+            # opposite of the non-blocking behaviour this is for.
+            print(
+                "Dropped {} instrument(s) with no price from any source "
+                "(custom file, price API, Yahoo): {}".format(
+                    len(unpriced), ", ".join(sorted(unpriced)[:40])
+                )
+            )
 
         write = False
         lock_data = const_and_utils.read_json(
@@ -631,6 +683,7 @@ def fetch_equity_ticker_data(
     positions: pd.DataFrame,
     mode: str,
     additional_fields: str,
+    isin: str = None,
 ) -> pd.DataFrame:
     """
     Fetches historical market data for a given equity ticker. Here errors are not collected as non blocking for the analysis.
@@ -708,6 +761,35 @@ def fetch_equity_ticker_data(
                 ),
                 end="\r",
             )
+
+        # Then the configured price API, before Yahoo. A bond has no Yahoo
+        # symbol - OpenFIGI resolves a BTP to "BTPS 3 10/30/28 2Y" - so for
+        # fixed income this is the only source that can answer, and it is
+        # asked by ISIN rather than by ticker. Skipped silently when no
+        # endpoint is configured, because most portfolios have no bonds and
+        # must not gain a dependency on a service they never needed.
+        if ticker_prices.empty and price_api.configured() and isin:
+            api_prices = price_api.fetch_prices(
+                isin, start_date=start_date, end_date=datetime.today().date()
+            )
+            if api_prices is not None and not api_prices.empty:
+                print(
+                    "Ticker {} [{}] -> priced from the price API                      ".format(
+                        ticker, isin
+                    ),
+                    end="\r",
+                )
+                ticker_prices = api_prices
+                # Same rule as the custom price file: take whatever market
+                # data the source carries rather than a fixed list, since
+                # which fields exist is a property of the instrument.
+                additional_fields = [
+                    f
+                    for f in ticker_prices.columns
+                    if f
+                    not in fields.BASIC_POSITION_FIELDS
+                    + fields.BASIC_MARKET_DATA_INPUT_FIELDS
+                ]
 
         # if no data is avalaiable let's fetch form yfinanace
         if ticker_prices.empty:

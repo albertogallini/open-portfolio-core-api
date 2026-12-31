@@ -121,6 +121,10 @@ def get_tickers_and_suffix(data: pd.DataFrame, select_exchange: bool = False):
                 columns={"q_idValue": fields.TRANSACTION_FIELD_ISIN}, inplace=True
             )
             result = result.merge(data, on="isin", how="left")
+            # Kept before the exchange filter, so an instrument that has no
+            # Yahoo-suffixed listing can be added back below rather than
+            # disappearing.
+            mapped = result
             result2 = pd.DataFrame()
             for ccy in suffixes.currency.unique():
                 suffixes_ccys = (
@@ -137,6 +141,31 @@ def get_tickers_and_suffix(data: pd.DataFrame, select_exchange: bool = False):
                         & (result[fields.FIELD_EXCHANGE].isin(suffixes_ccys))
                     ]
                     result2 = pd.concat([result2, r])
+
+            # An instrument whose exchanges carry no Yahoo suffix was being
+            # dropped here entirely - which removed every government bond in
+            # a portfolio before any price source was asked. A BTP has no
+            # Yahoo symbol by nature: OpenFIGI resolves it to
+            # "BTPS 3 10/30/28 2Y" and the suffix table has nothing to add.
+            # Such an instrument is kept with its unsuffixed ticker, so the
+            # ISIN-keyed price source can answer for it; if nothing can, it
+            # is dropped later at pricing, where that decision belongs and is
+            # reported.
+            if not mapped.empty:
+                survived = (
+                    set(result2[fields.TRANSACTION_FIELD_ISIN])
+                    if not result2.empty
+                    else set()
+                )
+                unsuffixed = mapped[
+                    ~mapped[fields.TRANSACTION_FIELD_ISIN].isin(survived)
+                ].drop_duplicates(subset=[fields.TRANSACTION_FIELD_ISIN])
+                if not unsuffixed.empty:
+                    print(
+                        "No exchange suffix for {} instrument(s); keeping them "
+                        "to be priced by ISIN".format(len(unsuffixed))
+                    )
+                    result2 = pd.concat([result2, unsuffixed])
             result = result2
 
         if not select_exchange:

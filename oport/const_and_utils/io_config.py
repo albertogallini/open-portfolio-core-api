@@ -290,7 +290,12 @@ def read_csv(
     except Exception as e:
         err_collector.record_error(
             operation_name="read_csv",
-            error_details="Missing the input stream [{}|{}|{}|{}] ".format(
+            # The exception was passed with nowhere to go: four braces, five
+            # arguments, and format drops the extra without a word. Every
+            # reading of this said only that a stream was missing, never that
+            # the key was absent, or unreadable, or malformed - which is the
+            # whole of what a reader wants from it.
+            error_details="Missing the input stream [{}|{}|{}|{}]: {}".format(
                 config.source, file_path, config.bucket_name, config.ftp_host, e
             ),
         )
