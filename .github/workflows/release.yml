@@ -1,0 +1,103 @@
+# Publishes to PyPI through Trusted Publishing: GitHub proves this workflow's
+# identity to PyPI over OIDC and PyPI issues a short-lived token for that one
+# upload. No API token is stored in this repository, so there is none to leak
+# or rotate.
+#
+# PyPI has to be told which workflow to trust, at
+# https://pypi.org/manage/account/publishing/, matching this file exactly:
+#
+#   PyPI project name   oport
+#   Owner               albertogallini
+#   Repository name     oport
+#   Workflow name       release.yml
+#   Environment         pypi
+#
+# A release is a tag: `git tag v1.0.0 && git push origin v1.0.0`. The tag has
+# to point at a commit whose pyproject version matches it, which the build
+# job checks before anything is uploaded.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # So the build can be exercised without publishing anything.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check the artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        run: pipx install poetry
+
+      - name: Refuse a tag that does not match the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="$(poetry version --short)"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match pyproject version $version"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME matches version $version"
+
+      - name: Build
+        run: poetry build
+
+      - name: Check the metadata renders on PyPI
+        run: |
+          pipx install twine
+          twine check dist/*
+
+      - name: Import the wheel in a clean environment
+        run: |
+          python -m venv /tmp/fresh
+          /tmp/fresh/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/fresh/bin/python -I -c "
+          import oport
+          from oport.oport_api import holdings_logic, performance_attribution_logic
+          from oport.const_and_utils import constants
+          import os
+          for path in (constants.METADATA_CCY_TICKERS, constants.METADATA_EXCHANCE_CODES):
+              assert os.path.exists(path), f'missing package data: {path}'
+          print('imported', oport.__version__, 'with its data intact')
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # Named here and on the PyPI publisher, so only this environment can
+    # upload. Add reviewers to it in the repository settings to require a
+    # human approval before a release leaves the building.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/oport
+    permissions:
+      # The OIDC token Trusted Publishing exchanges. The only job that gets it.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
