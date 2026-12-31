@@ -38,6 +38,33 @@
 
 ## Installation
 
+```bash
+pip install oport
+```
+
+Python `>=3.10, <3.13`. That is all that is needed to use the Python API; the
+sections below are for working on the library itself.
+
+```python
+import oport
+from oport.oport_api import holdings_logic   # or any other entry point
+
+print(oport.__version__)
+```
+
+The notebook helper in `oport.utils.notebook_code_snippet` renders through
+IPython, which the base install leaves out:
+
+```bash
+pip install "oport[notebooks]"
+```
+
+> **Licence**: the terms in `LICENSE.md` permit **non-commercial use only**.
+> Installing from a public index does not change them - see the licence before
+> using this in or for a business.
+
+### Working on the library
+
 The project is managed with [Poetry](https://python-poetry.org/). The `pyproject.toml` at the root of the repository declares all dependencies and the OpenBB plugin entry points.
 
 ### Prerequisites
@@ -49,7 +76,7 @@ The project is managed with [Poetry](https://python-poetry.org/). The `pyproject
 
 1. **Clone the repository**:
    ```bash
-   git clone <repo-url>
+   git clone https://github.com/albertogallini/oport.git
    cd oport
    ```
 
