@@ -76,7 +76,7 @@ The project is managed with [Poetry](https://python-poetry.org/). The `pyproject
 
 1. **Clone the repository**:
    ```bash
-   git clone https://github.com/albertogallini/oport.git
+   git clone https://github.com/albertogallini/open-portfolio-core-api.git
    cd oport
    ```
 

@@ -8,9 +8,13 @@
 #
 #   PyPI project name   oport
 #   Owner               albertogallini
-#   Repository name     oport
+#   Repository name     open-portfolio-core-api
 #   Workflow name       release.yml
 #   Environment         pypi
+#
+# The distribution is named oport; the repository it is built from is not.
+# PyPI matches the publisher on the repository, so this is the name that has
+# to appear in the form, not the package's.
 #
 # A release is a tag: `git tag v1.0.0 && git push origin v1.0.0`. The tag has
 # to point at a commit whose pyproject version matches it, which the build

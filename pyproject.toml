@@ -5,9 +5,9 @@ description = "Portfolio analytics engine: daily performance, return attribution
 authors = ["Alberto Gallini <info@openport.com>"]
 license = "LicenseRef-OpenPort-NonCommercial"
 readme = "README.md"
-homepage = "https://github.com/albertogallini/oport"
-repository = "https://github.com/albertogallini/oport"
-documentation = "https://github.com/albertogallini/oport/tree/main/docs"
+homepage = "https://github.com/albertogallini/open-portfolio-core-api"
+repository = "https://github.com/albertogallini/open-portfolio-core-api"
+documentation = "https://github.com/albertogallini/open-portfolio-core-api/tree/main/docs"
 keywords = [
     "portfolio",
     "performance",
