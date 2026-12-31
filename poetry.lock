@@ -5434,4 +5434,4 @@ notebooks = ["ipython"]
 [metadata]
 lock-version = "2.0"
 python-versions = ">=3.10,<3.13"
-content-hash = "c5c208b38e7a5632db8e4549ff14e254874ba90cae32de55f7b213df538ada21"
+content-hash = "b20c6e510fb7fc0a77816376fd754ab799ee4079eac04065455fbf7282db9dbc"
