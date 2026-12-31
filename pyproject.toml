@@ -49,7 +49,12 @@ python = ">=3.10,<3.13"
 # requests and typing_extensions arrived through openbb and yfinance for the
 # same reason - none of that survives a fresh install if those packages drop
 # the dependency.
-numpy = "^1.26 || ^2.0"
+# Written as one range, not "^1.26 || ^2.0": the || is a Poetry construct
+# with no equivalent in PEP 508. Poetry 1.8 quietly normalised it to this,
+# Poetry 2.5 emits it verbatim, and twine then rejects the wheel as having
+# invalid requires-dist metadata - so which Poetry built it decided whether
+# the artifact was publishable.
+numpy = ">=1.26,<3.0"
 scipy = "^1.11"
 beautifulsoup4 = "^4.12"
 requests = "^2.31"
