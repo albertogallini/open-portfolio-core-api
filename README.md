@@ -6,7 +6,10 @@
 ***Note:*** This library has been develped using OpenBB as Front-End, but there is not dependecny form OpenBB technology. The library can be used as a standalone component.
 
 <p align="center">
-  <img src="docs/oport.png" alt="OpenPort Logo" width="600" />
+  <a href="https://open-portfolio.com">
+    <img src="https://open-portfolio.com/assets/favicon_io/android-chrome-512x512.png"
+         alt="OpenPort" width="180" height="180" />
+  </a>
 </p>
 
 > 📄 **Documentation**
