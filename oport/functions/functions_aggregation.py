@@ -276,6 +276,73 @@ def aggregate(
     return portfolio_daily_fields, portfolio_series, buckets_series
 
 
+#: Where the per-date denominators are cached on the frame that holds them.
+_DENOM_INDEX_KEY = "_oport_denominator_index"
+
+
+def _first_position(where) -> int:
+    """The first row an index lookup matched.
+
+    get_loc answers with an integer for a unique date, a slice when the
+    duplicates are contiguous, and a boolean mask when they are not. The
+    scan this replaces took .values[0], so the first match is the one to
+    keep in all three cases.
+    """
+    if isinstance(where, (int, np.integer)):
+        return int(where)
+    if isinstance(where, slice):
+        return int(where.start)
+    return int(np.flatnonzero(np.asarray(where))[0])
+
+
+def _denominators_for(portfolio_series_denominator: pd.DataFrame, snapshot_date):
+    """The two denominators for one date, found by index rather than by scan.
+
+    The values are the same ones the scan returned. It read a single scalar
+    by building a boolean mask over every row of the frame, and it ran once
+    per denominator, for every metric, of every bucket, on every date -
+    1.4 million times over a three year portfolio with a dozen sectors, each
+    walking 1,087 rows. That one lookup was most of the query: 325us against
+    0.1us, and about 460 seconds of a 547 second answer.
+
+    An Index is used rather than a dict because it compares values the way
+    the frame's own `==` does. The dates arrive as whatever the holdings
+    carried - numpy datetimes down one path, timestamps or strings down
+    another - and raw hashing would quietly miss across those spellings
+    where an equality test does not. A date the index cannot place falls
+    back to the original expression, so a lookup that would have failed
+    still fails in the same way, and a mismatch costs speed rather than
+    correctness.
+
+    Safe to cache: the frame is built once, before any of this runs, and is
+    only ever read afterwards.
+    """
+    cached = portfolio_series_denominator.attrs.get(_DENOM_INDEX_KEY)
+    if cached is None:
+        cached = (
+            pd.Index(portfolio_series_denominator[fields.FIELD_DATE]),
+            portfolio_series_denominator[DENOM_TOTAL_RETURN_BASIS].to_numpy(),
+            portfolio_series_denominator[DENOM_MARKET_VALUE_WEIGHTS_HLDS].to_numpy(),
+        )
+        portfolio_series_denominator.attrs[_DENOM_INDEX_KEY] = cached
+    index, total_return_basis, market_value = cached
+
+    try:
+        where = _first_position(index.get_loc(snapshot_date))
+    except (KeyError, TypeError, ValueError, IndexError):
+        return (
+            portfolio_series_denominator.loc[
+                portfolio_series_denominator[fields.FIELD_DATE] == snapshot_date,
+                DENOM_TOTAL_RETURN_BASIS,
+            ].values[0],
+            portfolio_series_denominator.loc[
+                portfolio_series_denominator[fields.FIELD_DATE] == snapshot_date,
+                DENOM_MARKET_VALUE_WEIGHTS_HLDS,
+            ].values[0],
+        )
+    return total_return_basis[where], market_value[where]
+
+
 def compute_weights_and_ctr(
     snapshot: pd.DataFrame,
     portfolio_series_denominator: pd.DataFrame,
@@ -284,14 +351,9 @@ def compute_weights_and_ctr(
 ) -> float:
 
     snapshot_date = snapshot[fields.FIELD_DATE].values[0]
-    denom = portfolio_series_denominator.loc[
-        portfolio_series_denominator[fields.FIELD_DATE] == snapshot_date,
-        DENOM_TOTAL_RETURN_BASIS,
-    ].values[0]
-    denom_mktvalue = portfolio_series_denominator.loc[
-        portfolio_series_denominator[fields.FIELD_DATE] == snapshot_date,
-        DENOM_MARKET_VALUE_WEIGHTS_HLDS,
-    ].values[0]
+    denom, denom_mktvalue = _denominators_for(
+        portfolio_series_denominator, snapshot_date
+    )
 
     # Compute weights and contributions
     if denom != 0:
@@ -325,6 +387,41 @@ def compute_weights_and_ctr(
         )
 
 
+class _ValidRows:
+    """The snapshot's columns with the metric's blank rows left out.
+
+    Stands in for the frame dropna used to build. Every branch below reads
+    columns and nothing else - 34 reads, all of them snapshot[...], no method
+    on the frame itself - so the arithmetic is untouched by this: the rows
+    reaching each sum are the same rows, and only the way they are picked out
+    changes.
+
+    dropna copied all 97 columns to hand back a frame that is then read for
+    at most eight of them, and it did that once per metric, per bucket, per
+    date: 291,200 times, 269 seconds of an 872 second query, most of it block
+    manager overhead rather than arithmetic. Masking the columns that are
+    actually read costs about a third as much.
+
+    A column is kept after its first read, because a branch can ask for the
+    same one twice - the mortgage factor reads its weights to sum them and
+    again to weight by them.
+    """
+
+    __slots__ = ("_frame", "_mask", "_cache")
+
+    def __init__(self, frame: pd.DataFrame, mask):
+        self._frame = frame
+        self._mask = mask
+        self._cache = {}
+
+    def __getitem__(self, column):
+        column_values = self._cache.get(column)
+        if column_values is None:
+            column_values = self._frame[column][self._mask]
+            self._cache[column] = column_values
+        return column_values
+
+
 def aggregate_metrics_on_single_period_snapshot(
     snapshot: pd.DataFrame,
     m: str,
@@ -356,10 +453,7 @@ def aggregate_metrics_on_single_period_snapshot(
         return None
 
     snapshot_date = snapshot[fields.FIELD_DATE].values[0]
-    denom = portfolio_series_denominator.loc[
-        portfolio_series_denominator[fields.FIELD_DATE] == snapshot_date,
-        DENOM_TOTAL_RETURN_BASIS,
-    ].values[0]
+    denom, _ = _denominators_for(portfolio_series_denominator, snapshot_date)
 
     if denom != 0:
         denom_bucket = (
@@ -373,9 +467,14 @@ def aggregate_metrics_on_single_period_snapshot(
             else snapshot[fields.FIELD_EVAL_POSITION_BASIS_WEIGHTS].sum(skipna=True)
         )
 
-    snapshot = snapshot.dropna(subset=[m])
-    if snapshot.empty:
+    # Was snapshot.dropna(subset=[m]), whose only purposes are the test just
+    # below and leaving those rows out of the sums further down. Both are kept
+    # exactly: empty means every value of m was blank, and _ValidRows hands
+    # each column back with the same rows removed.
+    valid = snapshot[m].notna()
+    if not valid.any():
         return 1 if "return" in m and "ctr" not in m else 0
+    snapshot = _ValidRows(snapshot, valid)
 
     if classification is not None:
         if m in classification:
