@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "oport"
-version = "1.0.0"
+version = "1.0.1"
 description = "Portfolio analytics engine: daily performance, return attribution, risk and fixed income analytics over a holdings and transaction history."
 authors = ["Alberto Gallini <info@openport.com>"]
 license = "LicenseRef-OpenPort-NonCommercial"
