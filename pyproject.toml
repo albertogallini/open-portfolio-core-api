@@ -1,27 +1,93 @@
 [tool.poetry]
 name = "oport"
-version = "0.0.1"
-description = ""
+version = "1.0.0"
+description = "Portfolio analytics engine: daily performance, return attribution, risk and fixed income analytics over a holdings and transaction history."
 authors = ["Alberto Gallini <info@openport.com>"]
+license = "LicenseRef-OpenPort-NonCommercial"
 readme = "README.md"
+homepage = "https://github.com/albertogallini/open-portfolio-core-api"
+repository = "https://github.com/albertogallini/open-portfolio-core-api"
+documentation = "https://github.com/albertogallini/open-portfolio-core-api/tree/main/docs"
+keywords = [
+    "portfolio",
+    "performance",
+    "attribution",
+    "risk",
+    "fixed-income",
+    "finance",
+    "openbb",
+]
+# Not an OSI licence: the terms in LICENSE.md permit non-commercial use only,
+# so the classifier has to say proprietary. The index is public either way -
+# the licence governs what may be done with the code, not who may fetch it.
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "License :: Other/Proprietary License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
 packages = [{ include = "oport" }]
+# The terms travel with the code, in both artefacts.
+include = [{ path = "LICENSE.md", format = ["sdist", "wheel"] }]
+# The risk engine is vendored under oport/functions/risk and reached by a
+# relative import. Its own pyproject describes it as a separate distribution,
+# which it is not once installed here, and shipping that file inside the
+# package only invites a build tool to believe otherwise.
+exclude = ["oport/functions/risk/pyproject.toml"]
 
 [tool.poetry.dependencies]
 python = ">=3.10,<3.13"
-openbb-core = { version = "^1.3.6" }
-openbb-charting = { version = "^2.3.5" }
-openfigipy = { version = "^0.1.6" }
-yfinance =  { version ="^0.2.55" }
-xlrd = { version ="^2.0.1" }
-plotly =  { version ="^6.2.0" }
-fastapi = { version="^0.115" }
-boto3 = { version="1.40.14" }
-pandas = { version="^2.2.2" }
-numba = {version="^0.60.0"}
-paramiko = { version = "3.5.1" }
-starlette_context = { version = "0.4.0" }
-openpyxl = { version = "^3.0.10" }
-pydantic = { version = "^2.0.0" }
+# Declared because the code imports them. numpy and scipy were relied on
+# transitively through pandas, which is not a promise pandas makes, and bs4,
+# requests and typing_extensions arrived through openbb and yfinance for the
+# same reason - none of that survives a fresh install if those packages drop
+# the dependency.
+numpy = "^1.26 || ^2.0"
+scipy = "^1.11"
+beautifulsoup4 = "^4.12"
+requests = "^2.31"
+typing-extensions = "^4.8"
+pandas = "^2.2.2"
+# pandas reads .xlsx through openpyxl and .xls through xlrd. Neither is
+# imported here by name, and both are needed: io_config reads both.
+openpyxl = "^3.0.10"
+xlrd = "^2.0.1"
+openbb-core = "^1.3.6"
+openbb-charting = "^2.3.5"
+openfigipy = "^0.1.6"
+# openfigipy decorates with @cachedmethod(cache=TTLCache(...)), passing an
+# instance where cachetools 8.0.1 began requiring a callable, so importing
+# anything from oport_api dies with "cache must be callable". openfigipy asks
+# for cachetools with no upper bound of its own and 0.1.6 is its latest
+# release, so the bound has to live here: without it a fresh install resolves
+# the newest cachetools and the package cannot be imported at all.
+# Verified by installing each: 5.5.2, 6.2.0, 7.2.0 and 8.0.0 import; 8.0.1
+# through 8.0.5 do not.
+cachetools = ">=5.0,<8.0.1"
+yfinance = "^0.2.55"
+plotly = "^6.2.0"
+fastapi = "^0.115"
+pydantic = "^2.0.0"
+numba = "^0.60.0"
+# Were pinned to a single version each. A library that pins exactly takes the
+# choice away from everything else in the environment: any application already
+# holding another boto3 could not install this at all.
+boto3 = "^1.40"
+paramiko = "^3.5"
+# Optional, and the reason for the notebooks extra below.
+ipython = { version = "^8.0", optional = true }
+
+[tool.poetry.extras]
+# oport.utils.notebook_code_snippet renders its output through IPython, which
+# nothing else here needs.
+notebooks = ["ipython"]
 
 [tool.poetry.group.dev.dependencies]
 openbb-devtools = { version = "^1.0.0" }
