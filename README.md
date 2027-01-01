@@ -12,6 +12,12 @@
   </a>
 </p>
 
+<p align="center">
+  <a href="https://pepy.tech/project/oport">
+    <img src="https://static.pepy.tech/badge/oport" alt="Downloads" />
+  </a>
+</p>
+
 > 📄 **Documentation**
 > - [oport API Paper](https://open-portfolio.com/assets/open_portfolio_api_paper_v1.pdf) — full description of the API design, data model, and analytics methodology.
 > - [oport Risk Model](https://open-portfolio.com/assets/Open-Portfolio-RiskModel.pdf) — detailed specification of the multi-factor risk model (factor construction, EWMA covariance, VaR).
